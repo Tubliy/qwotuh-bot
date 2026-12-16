@@ -1,4 +1,5 @@
 """qwotuhbot: run with `python qwotuhbot.py`. Settings live in .env (see .env.example)."""
+import hashlib
 import logging
 
 import discord
@@ -9,8 +10,8 @@ from core import config
 from core.db import Database
 
 COGS = (
-    "health", "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "giveaways",
-    "community", "voice", "utility", "fun",
+    "health", "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "games", "shop",
+    "giveaways", "community", "voice", "utility", "fun",
 )
 log = logging.getLogger("bot")
 
@@ -97,6 +98,18 @@ class QwotuhBot(commands.Bot):
         except discord.HTTPException as e:
             log.warning("Coin emoji not made: %s", e)
 
+    async def make_profile(self) -> None:
+        """Put up the bot's own picture and banner, once for each new version of them."""
+        avatar, banner = ((config.ROOT / "assets" / "bot" / name).read_bytes() for name in ("avatar.png", "banner.png"))
+        version = hashlib.sha256(avatar + banner).hexdigest()
+        if await self.db.get("profile") == version:
+            return
+        try:
+            await self.user.edit(avatar=avatar, banner=banner)
+        except discord.HTTPException as e:
+            return log.warning("Profile picture not changed: %s", e)
+        await self.db.set("profile", version)
+
     async def on_guild_available(self, guild: discord.Guild):
         """At every start, but not before the server's emojis are known."""
         if self.is_home(guild):
@@ -112,6 +125,7 @@ class QwotuhBot(commands.Bot):
         await self.change_presence(
             activity=discord.Activity(type=discord.ActivityType.watching, name="for the next stream | /help")
         )
+        await self.make_profile()
 
     async def on_command_error(self, ctx: commands.Context, error: Exception):
         while (inner := getattr(error, "original", None)) is not None:

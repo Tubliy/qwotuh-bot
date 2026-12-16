@@ -55,6 +55,7 @@ CHANNELS = {
     "live": "live-now",
     "stream": "stream-chat",
     "roles": "get-roles",
+    "shop": "prestige-roles",
     "support": "support",
     "modlog": "mod-log",
     "serverlog": "server-log",

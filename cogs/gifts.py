@@ -1,4 +1,4 @@
-"""Joins qwotuh's TikTok live, turns gifts into Q Coins and keeps the stream's hype going."""
+"""Joins qwotuh's TikTok live, pays Q Coins for gifts and chatting there, and keeps the stream's hype going."""
 import asyncio
 import logging
 import re
@@ -11,6 +11,7 @@ from TikTokLive import TikTokLiveClient
 from TikTokLive.client.web.web_settings import WebDefaults
 from TikTokLive.events import CommentEvent, GiftEvent
 
+from cogs.economy import EARN, EARN_EVERY
 from core import config, lookup
 from core.db import LINK_MINUTES
 from core.live import IDLE, RESUME_WINDOW
@@ -36,7 +37,7 @@ class Gifts(commands.Cog):
         self.bot = bot
         self.client: TikTokLiveClient | None = None
         self.stream = 0
-        self.chatted: set[str] = set()  # TikTok ids already handled for the watch bonus this stream
+        self.chatted: dict[str, float] = {}  # when each TikTok account's last message was looked at
         self.fails, self.retry_at = 0, 0.0
         self.hype_lock = asyncio.Lock()
         if config.EULER_API_KEY:
@@ -156,17 +157,20 @@ class Gifts(commands.Cog):
         if match := CODE.search(text):
             user_id = await self.bot.db.use_link_code(match[1], sender, handle)
             if user_id:
-                self.chatted.discard(sender)
+                self.chatted.pop(sender, None)
                 diamonds = await self.pay(user_id, sender)
                 extra = f" Your earlier gifts paid **{diamonds * config.COINS_PER_DIAMOND:,}** {config.COIN}." if diamonds else ""
-                await self.tell(user_id, f"Linked to TikTok **@{handle}**. Your gifts now turn into Q Coins.{extra}")
-        if sender in self.chatted:
+                await self.tell(user_id, f"Linked to TikTok **@{handle}**. Your gifts now turn into Q Coins, and "
+                    f"chatting on his live pays {EARN} a minute.{extra}")
+        now = time.monotonic()
+        if now - self.chatted.get(sender, -EARN_EVERY) < EARN_EVERY:
             return
-        self.chatted.add(sender)
+        self.chatted[sender] = now
         if user_id := await self.bot.db.linked(sender):
             first = await self.bot.db.run("INSERT OR IGNORE INTO attendance VALUES (?, ?)", self.stream, user_id)
             if first.rowcount == 1:
                 await self.bot.db.earn(user_id, coins=WATCH_BONUS)
+            await self.bot.get_cog("Economy").chat(user_id, self.say)
 
     # --- rewards ---
     async def pay(self, user_id: int, tiktok_id: str) -> int:
@@ -248,11 +252,13 @@ class Gifts(commands.Cog):
     @commands.hybrid_command()
     @commands.cooldown(1, 15, commands.BucketType.user)
     async def link(self, ctx: commands.Context):
-        """Connect your TikTok so your gifts turn into Q Coins."""
+        """Connect your TikTok to earn Q Coins for chatting and gifts on his live."""
         code = await self.bot.db.new_link_code(ctx.author.id)
         text = (
             f"Type this in qwotuh's TikTok live chat:\n# link {code}\n"
-            f"It works for {LINK_MINUTES} minutes, only while he's live. Gifts you already sent count too."
+            f"It works for {LINK_MINUTES} minutes, only while he's live. After that, chatting there pays {EARN} Q Coins a minute, "
+            f"your first message of each stream {WATCH_BONUS} more, and gifts {config.COINS_PER_DIAMOND} per diamond. "
+            "Gifts you already sent count too."
         )
         await ctx.send(text, ephemeral=True)  # someone else could use a code they can see
 

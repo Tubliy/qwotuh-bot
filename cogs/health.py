@@ -22,6 +22,7 @@ NEEDED = (
     "embed_links", "attach_files", "add_reactions", "read_message_history", "manage_roles", "manage_channels",
     "manage_messages", "manage_nicknames", "manage_threads", "manage_guild", "move_members", "moderate_members",
     "kick_members", "ban_members", "mention_everyone", "view_audit_log",
+    "create_expressions", "manage_expressions",
 )
 
 

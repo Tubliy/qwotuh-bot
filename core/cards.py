@@ -10,8 +10,9 @@ W, H = 1000, 320
 WHITE, SOFT, DARK = (255, 255, 255), (221, 214, 254), (24, 10, 56)
 
 
+@lru_cache(maxsize=64)
 def font(size: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.load_default(size)  # ships with Pillow, so no font file to license
+    return ImageFont.truetype(config.ROOT / "assets" / "fonts" / "FredokaOne-Regular.ttf", size)
 
 
 def printable(name: str, fallback: str) -> str:
@@ -21,7 +22,7 @@ def printable(name: str, fallback: str) -> str:
 
 
 def fit(draw: ImageDraw.ImageDraw, text: str, size: int, width: int) -> tuple[str, ImageFont.FreeTypeFont]:
-    while size > 26 and draw.textlength(text, font(size)) > width:
+    while size > 20 and draw.textlength(text, font(size)) > width:
         size -= 2
     while len(text) > 1 and draw.textlength(text, font(size)) > width:
         text = text[:-2].rstrip() + "…"

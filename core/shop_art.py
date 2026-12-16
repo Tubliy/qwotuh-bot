@@ -1,0 +1,84 @@
+"""The shop's pages as pictures. Names and prices come from the shop itself, so a picture can't show an old price.
+Drawing is slow, so call these through asyncio.to_thread."""
+import io
+from functools import lru_cache
+
+from PIL import Image, ImageChops, ImageDraw
+
+from core import config
+from core.cards import WHITE, fit, png
+
+W, H, HEAD, EDGE, GAP = 1200, 1000, 350, 30, 22
+ART = config.ROOT / "assets"
+INK, GOLD = (16, 6, 40), (255, 205, 40)
+
+
+@lru_cache(maxsize=64)
+def icon(path: str, size: int) -> Image.Image:
+    with Image.open(ART / path) as im:
+        return im.convert("RGBA").resize((size, size), Image.LANCZOS)
+
+
+def rounded(size: tuple[int, int], radius: int) -> Image.Image:
+    mask = Image.new("L", (size[0] * 3, size[1] * 3))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] * 3 - 1, size[1] * 3 - 1), radius * 3, fill=255)
+    return mask.resize(size, Image.LANCZOS)
+
+
+def shade(size: tuple[int, int], top, bottom) -> Image.Image:
+    """Top color to bottom color."""
+    return Image.composite(Image.new("RGB", size, bottom), Image.new("RGB", size, top), Image.linear_gradient("L").resize(size))
+
+
+def text(draw, x: int, y: int, words: str, size: int, width: int, color=WHITE, edge: int | None = None) -> None:
+    """Centered on x, y."""
+    words, f = fit(draw, words, size, width)
+    draw.text((x, y), words, color, f, anchor="mm", stroke_width=max(3, f.size // 9) if edge is None else edge, stroke_fill=INK)
+
+
+def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int, coin: bool = True) -> None:
+    """A gold pill, centered on x, y."""
+    draw = ImageDraw.Draw(page)
+    amount, f = fit(draw, amount, size, width - (size + 34 if coin else 24))
+    wide = round(draw.textlength(amount, f)) + (size + 34 if coin else 28)
+    tall = round(size * 1.35)
+    left, top = x - wide // 2, y - tall // 2
+    page.paste(INK, (left - 5, top - 5), rounded((wide + 10, tall + 12), tall // 2 + 5))
+    page.paste(shade((wide, tall), (255, 222, 89), (250, 165, 15)), (left, top), rounded((wide, tall), tall // 2))
+    if coin:
+        face = icon("games/qcoin.png", size)
+        page.paste(face, (left + 8, y - size // 2), face)
+    draw.text((left + (size + 14 if coin else 14), y), amount, INK, f, anchor="lm")
+
+
+def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> io.BytesIO:
+    """cards: picture, name, price, note, on. Two rows under the header."""
+    out = shade((W, H), (46, 16, 101), (17, 6, 44))
+    with Image.open(ART / "shop" / "header.png") as head:
+        out.paste(head.convert("RGB"), (0, 0))
+    out.paste(glow, (0, HEAD - 3, W, HEAD + 5))
+    wide = (W - 2 * EDGE - (columns - 1) * GAP) // columns
+    tall = (H - HEAD - 2 * EDGE - GAP + 4) // 2
+    mask, inner = rounded((wide, tall), 30), rounded((wide - 10, tall - 10), 26)
+    face = shade((wide - 10, tall - 10), (91, 40, 180), (49, 20, 110))
+    light = Image.radial_gradient("L").resize((wide - 10, tall - 10))  # a soft glow behind the icon
+    face = Image.composite(face, Image.blend(face, Image.new("RGB", face.size, glow), .45), light.point(lambda v: min(255, v * 2)))
+    small = columns > 3
+    for i, card in enumerate(cards):
+        x, y = EDGE + i % columns * (wide + GAP), HEAD + EDGE + i // columns * (tall + GAP)
+        out.paste(INK, (x, y + 7), mask)
+        out.paste(glow if card["on"] else (90, 84, 110), (x, y), mask)
+        out.paste(face if card["on"] else face.convert("L").convert("RGB"), (x + 5, y + 5), inner)
+        size, middle = (140 if small else 132), x + wide // 2
+        art = icon(card["picture"], size)
+        out.paste(art, (middle - size // 2, y + (20 if small else 14)), art if card["on"] else ImageChops.multiply(
+            art.getchannel("A"), Image.new("L", art.size, 110)))
+        draw = ImageDraw.Draw(out)
+        if small:
+            text(draw, middle, y + 188, card["name"], 34, wide - 24)
+            price(out, middle, y + 244, card["price"], 34, wide - 20)
+        else:
+            text(draw, middle, y + 169, card["name"], 40, wide - 30)
+            text(draw, middle, y + 205, card["note"], 25, wide - 30, (221, 206, 255), 3)
+            price(out, middle, y + 246, card["price"], 35, wide - 30, card["on"])
+    return png(out)

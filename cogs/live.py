@@ -60,7 +60,8 @@ class Live(commands.Cog):
     async def poll(self):
         try:
             self.last = {name: await c.is_live() for name, c in self.checkers.items()}
-            await self.apply(self.last)
+            if await self.apply(self.last) == "announce":
+                self.bot.dispatch("went_live")  # the shop lists the shoutouts that are waiting
         except Exception:  # one bad round must not stop the loop for good
             log.exception("Live check round failed")
         try:
@@ -267,6 +268,8 @@ class Live(commands.Cog):
     async def golive(self, ctx: commands.Context):
         """Post the live announcement now, without waiting for the automatic check."""
         action = await self.apply({"tiktok": True, "twitch": self.last.get("twitch")}, manual=True)
+        if action == "announce":
+            self.bot.dispatch("went_live")
         await ctx.send({
             "announce": "Posted.",
             "no_channel": "I couldn't find a live-now or announcements channel to post in.",

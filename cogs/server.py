@@ -209,7 +209,7 @@ class Server(commands.Cog):
             files=files, view=Confirm(self, interaction.user.id), ephemeral=True,
         )
 
-    @setup_group.command(name="panels", description="Post the rules, role picker and ticket panel")
+    @setup_group.command(name="panels", description="Post the rules, role picker, ticket panel and shop")
     @app_commands.checks.has_permissions(administrator=True)
     async def setup_panels(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -358,29 +358,32 @@ class Server(commands.Cog):
         rules = discord.Embed(title="Server rules", color=config.VIOLET, description="\n\n".join(
             f"**{i}. {title}**\n{text}" for i, (title, text) in enumerate(RULES, 1)
         ))
-        for key, embed, view in (
-            ("rules", rules, None),
-            ("roles", *self.bot.get_cog("Roles").panel()),
-            ("support", *self.bot.get_cog("Tickets").panel()),
+        for key, post in (
+            ("rules", {"embed": rules}),
+            ("roles", dict(zip(("embed", "view"), self.bot.get_cog("Roles").panel()))),
+            ("support", dict(zip(("embed", "view"), self.bot.get_cog("Tickets").panel()))),
+            ("shop", await self.bot.get_cog("Shop").panel()),
         ):
             channel = lookup.channel(guild, key)
             if not channel:
                 problems.append(f"No {config.CHANNELS.get(key, key)} channel for its panel")
                 continue
             try:
-                await self.post_panel(channel, key, embed, view)
+                await self.post_panel(channel, key, **post)
                 posted.append(channel.name)
             except discord.HTTPException as e:
                 problems.append(f"Panel in {channel.name}: {e.text or e}")
         return posted, problems
 
-    async def post_panel(self, channel, key: str, embed, view) -> None:
+    async def post_panel(self, channel, key: str, file: discord.File | None = None, **post) -> None:
         if old := await self.bot.db.get(f"panel:{key}"):  # update in place instead of stacking copies
             try:
-                return await channel.get_partial_message(old).edit(embed=embed, view=view)
+                return await channel.get_partial_message(old).edit(**post, attachments=[file] if file else [])
             except discord.NotFound:
                 pass
-        message = await channel.send(embed=embed, **({"view": view} if view else {}))
+        if file:
+            file.reset()  # the try above may have read it
+        message = await channel.send(**post, **({"file": file} if file else {}))
         await self.bot.db.set(f"panel:{key}", message.id)
 
 

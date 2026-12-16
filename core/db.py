@@ -105,6 +105,22 @@ CREATE TABLE IF NOT EXISTS reports (
     PRIMARY KEY (message_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS tempbans (user_id INTEGER PRIMARY KEY, until REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS perks (  -- bought in the shop. until is empty for what people keep
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,  -- color, role, emoji or boost
+    role_id INTEGER NOT NULL,  -- the emoji's id for an emoji, 0 for a boost, -1 for a color that's switched off
+    color INTEGER NOT NULL,
+    until REAL,
+    PRIMARY KEY (user_id, kind)
+);
+CREATE TABLE IF NOT EXISTS orders (  -- paid for, and waiting for qwotuh or a mod
+    message_id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    item TEXT NOT NULL,
+    text TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    gifted INTEGER NOT NULL  -- how much of the price was gift coins, so a refund gives back the same kind
+);
 """
 LINK_MINUTES = 30
 COPIES = 3  # backups kept next to the database
@@ -112,7 +128,7 @@ COPIES = 3  # backups kept next to the database
 CURRENT = {  # table and which rows
     "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup') "
                 "OR key LIKE 'panel:%' OR key LIKE 'ticket:%'",
-    "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1",
+    "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1", "perks": "1",
 }
 
 
@@ -316,18 +332,21 @@ class Database:
             user_id, coins, xp, gifted,
         )
 
-    async def spend(self, user_id: int, amount: int, earned_only: bool = False) -> bool:
-        """Take coins only if the balance covers it. One statement, so no double spend."""
-        if earned_only:
-            cur = await self.run(
-                "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?", amount, user_id, amount
-            )
-        else:  # gift coins go first, because they have fewer uses
-            cur = await self.run(
-                "UPDATE users SET coins = coins - (?1 - MIN(gifted, ?1)), gifted = gifted - MIN(gifted, ?1) "
-                "WHERE user_id = ?2 AND coins + gifted >= ?1", amount, user_id,
-            )
+    async def spend(self, user_id: int, amount: int) -> bool:
+        """Take earned coins, if there are enough. One statement, so no double spend."""
+        cur = await self.run("UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?", amount, user_id, amount)
         return cur.rowcount == 1
+
+    async def pay(self, user_id: int, price: int) -> int | None:
+        """Take the price for something in the shop, gift coins first. Returns how many of those it took, None if it's too much."""
+        async with self.writing():
+            have = await self.user(user_id)
+            if have["total"] < price:
+                return None
+            gifted = min(have["gifted"], price)
+            await self.conn.execute(
+                "UPDATE users SET coins = coins - ?, gifted = gifted - ? WHERE user_id = ?", (price - gifted, gifted, user_id))
+            return gifted
 
     async def claim_daily(self, user_id: int, amount: int, cooldown: int = 86400) -> float:
         """Pay the daily reward. Returns 0 if paid, else the seconds left to wait."""

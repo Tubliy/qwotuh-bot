@@ -6,10 +6,12 @@ The utility bot for qwotuh's Discord server.
 | --- | --- |
 | Stream alerts | Checks TikTok every minute. When qwotuh goes live it pings everyone once, with the stream's real title, cover picture and viewer count from TikTok, then keeps the count fresh and closes the post when the stream ends. Twitch works too. New TikTok videos are posted with a Clip Pings ping. `/live` `/golive` |
 | TikTok gifts | Joins the live and turns gifts into Q Coins for linked members, with supporter roles, hype goals that start double coins, a watch bonus and a recap after each stream. `/link` `/unlink` `/gifters` `/hype` |
-| Server setup | `/setup server` previews the layout, gives you a backup file, then applies it when you press the button. It never deletes a channel. `/setup panels` reposts the rules, role picker and ticket panel |
+| Server setup | `/setup server` previews the layout, gives you a backup file, then applies it when you press the button. It never deletes a channel. `/setup panels` reposts the rules, role picker, ticket panel and shop |
 | Moderation | `/warn` `/note` `/timeout` `/untimeout` `/kick` `/ban` (for good or for a while) `/unban` `/history` `/delcase` `/clear` `/slowmode` `/lock` `/lockdown` `/role` `/nick` `/blockword`, plus automatic spam, invite, mass ping and banned word handling. An account that posts the same thing in three channels at once is treated as hacked: its posts go and it's timed out for a day. Members can right-click a message > Apps > Report message |
 | Server log | Deleted and edited messages, joins, leaves, staff commands, and who changed a member's roles or created or deleted a channel or role. New account warnings, and raid alerts with a button that pauses invites. Bans, kicks and timeouts done by hand in Discord become cases too |
-| Q Coins and levels | `/coins` `/daily` `/give` `/gamble` `/slots` `/duel` `/leaderboard` `/rank` `/shop` `/buy`, with roles at levels 5, 10, 25 and 50 |
+| Q Coins and levels | 100 coins a minute for chatting, here or on the TikTok live. `/coins` `/daily` `/give` `/leaderboard` `/rank`, with roles at levels 5, 10, 25 and 50 |
+| Games | `/gamble` `/slots` `/duel`, all animated. The first two have a button to go again. Coins from gifts can't be gambled |
+| Shop | `/shop` shows a picture with buttons: name colors, your own role or emoji, double XP, coin parties, mystery boxes and prestige. `/shopitem` takes something out of the shop or puts it in. Things qwotuh does on stream (shoutout, song, filter, dare, pick the game, play with him) are out until he picks some. Those orders wait in the mod log with Done and Refund buttons, and he is pinged about them when he goes live |
 | Community | Highlights board (four ⭐ on a message), `/suggest`, `/birthday`, `/afk`, saved answers with `/tag`, `/sticky` notes, voice rooms people open themselves, giveaways, polls and reminders |
 | Upkeep | Sends the owner a backup every day with a Restore button, and a message when something breaks or TikTok blocks the live check. `/status` lists anything that needs fixing. People who leave and come back keep their prestige, supporter and ping roles |
 | Tools | `/embed` and `/announce` for posts with a picture and a ping, role picker, private tickets with saved copies, `/userinfo` `/serverinfo` `/avatar` `/help` |
@@ -31,7 +33,7 @@ Register an app at [dev.twitch.tv/console](https://dev.twitch.tv/console) with `
 
 ## TikTok gifts
 
-A member runs `/link`, gets a code, and types it in the TikTok live chat. That proves the account is theirs. From then on each gift pays 25 Q Coins per diamond (a Rose is 1 diamond), and gifts sent before linking are paid at that moment. Change the rate with `COINS_PER_DIAMOND` in `.env`.
+A member runs `/link`, gets a code, and types it in the TikTok live chat. That proves the account is theirs. From then on chatting on the live pays 100 Q Coins a minute, the first message of each stream 500 more, and each gift 25 Q Coins per diamond (a Rose is 1 diamond), and gifts sent before linking are paid at that moment. Change the rate with `COINS_PER_DIAMOND` in `.env`.
 
 Coins from gifts work in the shop only. They can't be gambled or sent to others, because gifts cost real money.
 
@@ -77,7 +79,7 @@ The coin is the server's emoji named `qcoin`. The bot finds it by name, so to ch
 
 Run `/setup server`, read the preview, then press **Apply this setup**. Channels and roles that are already there keep their history, permissions and colors. They only get the new name, place or icon. Role icons need server boost level 2.
 
-A copy of the old layout is saved in the data folder under `backups` each time. After setup you can take Administrator away, as long as the bot keeps Send Messages, Send Messages in Threads, Create Public Threads, Manage Roles, Manage Channels, Manage Messages, Manage Nicknames, Manage Threads, Manage Server, View Audit Log, Move Members, Moderate Members, Kick, Ban and Mention Everyone. Without Mention Everyone the live ping notifies nobody. `/status` says if one is missing.
+A copy of the old layout is saved in the data folder under `backups` each time. After setup you can take Administrator away, as long as the bot keeps Send Messages, Send Messages in Threads, Create Public Threads, Manage Roles, Manage Channels, Manage Messages, Manage Nicknames, Manage Threads, Manage Server, Create Expressions, Manage Expressions, View Audit Log, Move Members, Moderate Members, Kick, Ban and Mention Everyone. Without Mention Everyone the live ping notifies nobody. `/status` says if one is missing.
 
 To bring back old Q Coin balances, upload the old `qcoins.json` with `fly ssh sftp shell` and `put qcoins.json /data/qcoins.json`, then run `fly apps restart`.
 

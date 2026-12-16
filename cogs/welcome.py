@@ -62,7 +62,9 @@ class Welcome(commands.Cog):
     async def give_roles(self, member: discord.Member) -> None:
         """Viewers for everyone, plus what someone had before they left."""
         names = [config.MEMBER_ROLE, *(n for n in await self.bot.db.get(f"roles:{member.id}", []) if lookup.plain(n) in KEPT)]
-        roles = [r for r in (lookup.role(member.guild, n) for n in names) if r and r not in member.roles]
+        bought = await self.bot.db.all("SELECT role_id FROM perks WHERE user_id = ? AND kind IN ('color', 'role')", member.id)
+        found = [*(lookup.role(member.guild, n) for n in names), *(member.guild.get_role(row["role_id"]) for row in bought)]
+        roles = [r for r in found if r and r not in member.roles]
         if high := [r.name for r in roles if not r.is_assignable()]:
             log.error("Can't give %s: move my role above it", ", ".join(high))
         if roles := [r for r in roles if r.is_assignable()]:

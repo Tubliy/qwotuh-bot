@@ -41,7 +41,7 @@ LAYOUT = (
         Ch("📜┃rules", ("rule", "server-rules"), "Read these before you post.", read_only=True),
         Ch("📢┃announcements", ("announcement", "news"), "Big updates from qwotuh.", read_only=True),
         Ch("🎭┃get-roles", ("roles", "self-roles", "reaction-roles"), "Pick what you get pinged for.", read_only=True),
-        Ch("🏆┃prestige-roles", topic="Every prestige rank. Buy them with /buy.", optional=True),
+        Ch("🏆┃prestige-roles", topic="The Q Coin shop and every prestige rank.", optional=True),
         Ch("🔗┃socials", topic="Everywhere you can find qwotuh.", optional=True),
         Ch("👕┃merch", topic="Official merch.", optional=True),
         Ch("🎫┃support", ("ticket", "tickets"), "Open a private ticket with the mods.", read_only=True),

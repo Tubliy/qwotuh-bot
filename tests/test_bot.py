@@ -1,7 +1,9 @@
 """Runs without Discord, TikTok or Twitch: python -m pytest"""
 import asyncio
+import copy
 import datetime as dt
 import gzip
+import io
 import itertools
 import json
 import logging
@@ -15,11 +17,14 @@ import discord
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from discord.ext import commands
+from PIL import Image, ImageDraw
 
 import qwotuhbot
 from cogs.community import Community
-from cogs.economy import SLOTS, Duel, Economy, level_for, slot_payout, xp_for
+from cogs.economy import Economy, level_for, xp_for
 from cogs.fun import rps_result
+from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, Duel, Games, slot_payout
 from cogs.gifts import Gifts
 from cogs.giveaways import Giveaways
 from cogs.health import DAILY_MAX, NEEDED, Health
@@ -27,6 +32,7 @@ from cogs.live import BLIND_ROUNDS, Live
 from cogs.logs import Logs, RAID_JOINS
 from cogs.moderation import COPY_CHANNELS, Moderation, load_words, parse_duration
 from cogs.server import Server, channel_changes, describe, plan, role_order
+from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, ShopButton, clean_name, read_color
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
@@ -211,7 +217,10 @@ def with_gifts(test):
         guild = MagicMock(text_channels=[channel], roles=roles)
         guild.get_member.return_value = member
         user = MagicMock(send=AsyncMock())
-        cog = Gifts(NS(db=db, home=guild, get_user=lambda _: user))
+        bot = NS(db=db, home=guild, get_user=lambda _: user)
+        economy = Economy(bot)
+        bot.get_cog = lambda _: economy
+        cog = Gifts(bot)
         cog.stream = 5000
         await test(cog, db, channel, member)
         await db.close()
@@ -252,10 +261,17 @@ def test_gifts_before_linking_are_paid_on_link():
         await cog.take_comment("7", "user7", f"hey link {code}")
         assert await db.linked("7") == 1
         data = await db.user(1)
-        assert data["gifted"] == 200 * config.COINS_PER_DIAMOND and data["coins"] == 500  # gifts + watch bonus
+        assert data["gifted"] == 200 * config.COINS_PER_DIAMOND and data["coins"] == 600  # gifts, watch bonus and chatting
         assert [r.name for r in member.add_roles.call_args.args] == ["Supporter"]
         await cog.take_comment("7", "user7", "hello again")
-        assert (await db.user(1))["coins"] == 500  # the bonus is once per stream
+        assert (await db.user(1))["coins"] == 600  # nothing for a second message in the same minute
+        cog.chatted.clear()
+        cog.bot.get_cog("Economy").last.clear()  # a minute later
+        await cog.take_comment("7", "user7", "still here")
+        data = await db.user(1)
+        assert data["coins"] == 700 and 30 <= data["xp"] <= 50  # the bonus is once per stream
+        await cog.take_comment("8", "stranger", "hi")
+        assert await db.coins(8) == 0
     with_gifts(check)
 
 
@@ -278,11 +294,11 @@ def test_gift_coins_cannot_be_gambled_but_can_be_spent():
     async def go():
         db = await memory_db()
         await db.earn(1, coins=100, gifted=400)
-        assert not await db.spend(1, 101, earned_only=True)
-        assert await db.spend(1, 450)
+        assert not await db.spend(1, 101)
+        assert await db.pay(1, 450) == 400  # gift coins first
         data = await db.user(1)
         assert (data["gifted"], data["coins"]) == (0, 50)
-        assert not await db.spend(1, 51)
+        assert await db.pay(1, 51) is None and await db.coins(1) == 50
         await db.close()
     asyncio.run(go())
 
@@ -538,8 +554,9 @@ def test_setup_on_the_real_server_keeps_private_channels_private(tmp_path, monke
     async def go():
         guild, roles, at = real_server()
         db = await memory_db()
-        panel = lambda: NS(panel=lambda: (discord.Embed(), discord.ui.View()))
-        cog = Server(NS(db=db, get_cog=lambda _: panel()))
+        panel = NS(panel=lambda: (discord.Embed(), discord.ui.View()))
+        shop = NS(panel=AsyncMock(return_value={"content": "Shop", "view": discord.ui.View()}))
+        cog = Server(NS(db=db, get_cog=lambda name: shop if name == "Shop" else panel))
         with patch("cogs.server.asyncio.sleep", AsyncMock()), patch("cogs.server.snapshot", return_value="{}"):
             problems = await cog.apply(guild)
         assert not [p for p in problems if "panel" not in p.lower()], problems
@@ -620,14 +637,17 @@ def test_duel_moves_coins_once():
         db = await memory_db()
         await db.earn(1, coins=100)
         await db.earn(2, coins=100)
-        a, b = NS(id=1, mention="a"), NS(id=2, mention="b")
-        duel = Duel(db, a, b, 60)
-        click = NS(user=b, response=NS(edit_message=AsyncMock()))
-        await duel.accept.callback(click)
-        await duel.accept.callback(click)  # double click
-        assert sorted([await db.coins(1), await db.coins(2)]) == [40, 160]
-        poor = Duel(db, a, b, 1000)
-        await poor.accept.callback(click)
+        a, b = (NS(id=i, mention=n, name=n, display_name=n) for i, n in ((1, "a"), (2, "b")))
+        games, faces = Games(NS(db=db)), [(config.ROOT / "assets" / "roles" / "viewer.png").read_bytes()] * 2
+        click = NS(user=b, response=NS(defer=AsyncMock()), edit_original_response=AsyncMock())
+        with quick():
+            duel = Duel(games, a, b, 60, faces)
+            await duel.accept.callback(click)
+            await duel.accept.callback(click)  # double click
+            assert sorted([await db.coins(1), await db.coins(2)]) == [40, 160]
+            poor = Duel(games, a, b, 1000, faces)
+            await poor.accept.callback(click)
+        assert "can't cover" in click.edit_original_response.call_args.kwargs["content"]
         assert await db.coins(1) + await db.coins(2) == 200
         await db.close()
     asyncio.run(go())
@@ -1489,4 +1509,589 @@ def test_every_cog_loads(tmp_path, monkeypatch):
             assert len(commands) == len({c.name for c in commands}) > 30
             for command in commands:
                 command.to_dict(bot.tree)  # raises if Discord would reject the shape
+    asyncio.run(go())
+
+
+# --- shop ---
+class ShopRole:
+    """Orders like Discord's: by position, then by who's newest."""
+    def __init__(self, guild, id, position, name, color=0, icon=None):
+        self.guild, self.id, self.position, self.name, self.color, self.icon = guild, id, position, name, discord.Color(color), icon
+        self.mention = f"<@&{id}>"
+    def is_default(self):
+        return self.position == 0
+    def __lt__(self, other):
+        return (self.position, -self.id) < (other.position, -other.id)
+    def __ge__(self, other):
+        return not self < other
+    async def edit(self, name, color=None, display_icon=None, reason=None):
+        self.name, self.icon = name, display_icon or self.icon
+        self.color = self.color if color is None else discord.Color(int(color))
+    async def delete(self, reason=None):
+        self.guild.by_id.pop(self.id)
+        for m in self.guild.members.values():
+            m.mine.discard(self.id)
+
+
+class ShopGuild:
+    name, features, emoji_limit = "Qwotuh's Server", ["ROLE_ICONS"], 50
+
+    def __init__(self):
+        self.by_id, self.members, self.ids, self.unavailable = {}, {}, itertools.count(100), False
+        for i, name in enumerate(["@everyone", "Viewers", "Prestige 1", "Master Prestige", "Moderator", "Admin", "Bot", "Owner"]):
+            self.by_id[i] = ShopRole(self, i, i, name, 0x111111 * (i % 7))
+        self.me = NS(top_role=self.by_id[6])
+        self.posts, self.emojis = {}, []
+        self.modlog = named("mod-log", id=7, send=AsyncMock(side_effect=self.post), fetch_message=AsyncMock(side_effect=self.fetch),
+                            get_partial_message=lambda id: NS(jump_url=f"https://discord.com/{id}"))
+        self.general = named("general", id=8, send=AsyncMock())
+        self.text_channels = [self.modlog, self.general]
+    async def post(self, *_, file=None, view=None, **__):
+        data = file.fp.read() if file else None
+        post = NS(id=next(self.ids), components=["buttons"] if view else [], embeds=[], guild=self, attachments=[NS(read=AsyncMock(return_value=data))])
+        self.posts[post.id] = post
+        return post
+    async def fetch(self, id):
+        if id not in self.posts:
+            raise discord.NotFound(NS(status=404, reason="gone"), "gone")
+        return self.posts[id]
+    @property
+    def roles(self):
+        return sorted(self.by_id.values())
+    async def fetch_roles(self):
+        return list(self.by_id.values())
+    def get_role(self, id):
+        return self.by_id.get(id)
+    def get_member(self, id):
+        return self.members.get(id)
+    async def fetch_member(self, id):
+        return self.members[id]
+    def get_emoji(self, id):
+        return next((e for e in self.emojis if e.id == id), None)
+    async def create_custom_emoji(self, name, image, reason=None):
+        emoji = NS(id=next(self.ids), name=name, image=image, animated=False)
+        emoji.delete = AsyncMock(side_effect=lambda reason: self.emojis.remove(emoji))
+        self.emojis.append(emoji)
+        return emoji
+    async def create_role(self, name, color, display_icon=None, reason=None):
+        role = ShopRole(self, next(self.ids), 1, name, color, display_icon)
+        self.by_id[role.id] = role
+        return role
+    async def edit_role_positions(self, positions, reason=None):
+        assert not any(r.is_default() for r in positions)
+        for role, at in positions.items():
+            role.position = at
+    def names(self):
+        return [r.name for r in self.roles]
+
+
+class ShopMember:
+    bot, display_name, mention, display_avatar = False, "x", "<@1>", NS(url="https://x")
+
+    def __init__(self, guild, id, *roles):
+        self.guild, self.id, self.mine, self.send, self.fail = guild, id, set(roles), AsyncMock(), None
+        guild.members[id] = self
+    @property
+    def roles(self):
+        return [r for r in self.guild.roles if r.id in self.mine]
+    def get_role(self, id):
+        return self.guild.get_role(id) if id in self.mine else None
+    async def add_roles(self, *roles, reason=None):
+        if self.fail:
+            raise self.fail
+        self.mine |= {r.id for r in roles}
+    async def remove_roles(self, *roles, reason=None):
+        self.mine -= {r.id for r in roles}
+
+
+async def open_shop():
+    db, guild = await memory_db(), ShopGuild()
+    cogs = {name: NS(blocked=lambda text: "slur" in text, write=AsyncMock()) for name in ("Moderation", "Logs")}
+    bot = NS(db=db, home=guild, get_cog=cogs.get, get_user=guild.get_member, on_slash_error=AsyncMock())
+    cogs["Shop"], cogs["Games"] = Shop(bot), Games(bot)
+    return db, guild, cogs["Shop"]
+
+
+def press(shop, member, private=False, opened_by=None):
+    """Someone using a button under the shop."""
+    return NS(
+        user=member, client=shop.bot, permissions=NS(moderate_members=True),
+        message=NS(flags=NS(ephemeral=private), interaction_metadata=opened_by and NS(user=opened_by)),
+        response=NS(defer=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock(), is_done=lambda: True),
+        followup=NS(send=AsyncMock()), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(),
+    )
+
+
+def forbidden():
+    return discord.Forbidden(NS(status=403, reason="no"), "no")
+
+
+def test_shop_pages_are_complete():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, seen = ShopMember(guild, 1), []
+        labels = lambda view: [b.item.label for b in view.children]
+        assert labels((await shop.panel())["view"]) == ["For you", "Prestige"]  # nothing he hasn't agreed to
+        assert labels((await shop.counter(member, "you"))["view"])[:3] == ["For you", "Prestige", "Name color"]
+        with pytest.raises(commands.BadArgument):
+            await shop.sell(press(shop, member), "dare", AsyncMock())
+        await Shop.shopitem.callback(shop, NS(send=AsyncMock()), "shoutout")
+        assert labels((await shop.panel())["view"]) == ["For you", "On stream", "Prestige"]
+        await db.set("shop_off", [])
+        draw = ImageDraw.Draw(Image.new("RGB", (9, 9)))
+        for tab in TABS:
+            picture = Image.open((await shop.picture(tab)).fp)
+            assert picture.size == (1200, 1000)
+            page = await shop.counter(member, tab)
+            rows = [len(row["components"]) for row in page["view"].to_components()]
+            assert max(rows) <= 5 and len(rows) <= 5
+            seen += [button.item.custom_id for button in page["view"].children]
+        assert all(ShopButton.__discord_ui_compiled_template__.fullmatch(i) for i in seen)
+        assert {i.split(":")[2] for i in seen if ":buy:" in i} == {*ITEMS, "prestige"}
+        for key, item in ITEMS.items():  # nothing gets cut off with "…" on its card
+            for words, size in ((item.name, 40), (item.note, 25)):
+                assert cards.fit(draw, words, size, 335)[0] == words, words
+            assert key in ("boost", "party", "box") or len(shop.form(key).to_dict()["title"]) <= 45
+        worth = sum((ITEMS["boost"].price if prize == BOOST else prize) * n for prize, n in BOX.items()) / sum(BOX.values())
+        assert sum(BOX.values()) == 1000 and 0.8 < worth / BOX_PRICE < 0.95
+        first = shop.drawn["you"][1]
+        await Shop.shopitem.callback(shop, NS(send=AsyncMock()), "party")
+        await shop.picture("you")
+        assert shop.drawn["you"][1] != first
+        assert [b.item.label for b in (await shop.counter(member, "you"))["view"].children if b.item.disabled] == ["Coin party"]
+        with pytest.raises(commands.BadArgument):
+            await shop.sell(press(shop, member), "party", AsyncMock())
+        await db.close()
+    asyncio.run(go())
+
+
+def test_shop_buttons_open_the_right_thing():
+    async def go():
+        db, guild, shop = await open_shop()
+        me, other = ShopMember(guild, 1), ShopMember(guild, 2)
+        mine, theirs = press(shop, me, opened_by=me), press(shop, me, opened_by=other)
+        await ShopButton("tab", "stream").callback(mine)
+        await ShopButton("tab", "stream").callback(theirs)  # opens their own instead of changing someone else's
+        assert mine.edit_original_response.await_count == 1 and not theirs.edit_original_response.await_count
+        assert theirs.followup.send.call_args.kwargs["ephemeral"]
+        await ShopButton("buy", "color").callback(mine)  # no coins yet
+        assert "costs 10,000" in str(shop.bot.on_slash_error.call_args.args[1]) and not mine.response.send_modal.await_count
+        await db.earn(1, gifted=200_000)
+        await ShopButton("buy", "box").callback(mine)
+        assert "Gift coins" in str(shop.bot.on_slash_error.call_args.args[1])
+        await ShopButton("buy", "color").callback(mine)
+        form = mine.response.send_modal.call_args.args[0]
+        form.children[0].component._values = ["Pink"]
+        form.children[1].component._value = ""
+        await form.on_submit(sent := press(shop, me, opened_by=me))
+        assert me.roles[-1].name == "Color #F472B6" and await db.coins(1) == 190_000
+        assert "190,000" in sent.edit_original_response.call_args.kwargs["content"]
+        await ShopButton("buy", "prestige").callback(mine)
+        sure = mine.followup.send.call_args.kwargs["view"]
+        yes = press(shop, me, private=True)
+        await sure.yes.callback(yes)
+        await sure.yes.callback(yes)  # double click
+        assert "Prestige 1" in [r.name for r in me.roles] and await db.coins(1) == 140_000
+        await db.close()
+    asyncio.run(go())
+
+
+def test_prestige_is_paid_back_when_the_role_fails():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        await db.earn(1, coins=PRESTIGE_PRICE - 10, gifted=10)
+        member.fail = forbidden()
+        with pytest.raises(discord.Forbidden):
+            await shop.buy_prestige(member, 1)
+        data = await db.user(1)
+        assert (data["coins"], data["gifted"]) == (PRESTIGE_PRICE - 10, 10) and not member.mine
+        member.fail = None
+        with pytest.raises(commands.BadArgument):  # one at a time, in order
+            await shop.buy_prestige(member, 10)
+        await shop.buy_prestige(member, 1)
+        assert await db.coins(1) == 0 and [r.name for r in member.roles] == ["Prestige 1"]
+        assert await db.get("roles:1") == ["Prestige 1"] and shop.next_rank(member) == 2
+        await db.close()
+    asyncio.run(go())
+
+
+def test_bought_colors_show_over_ranks_but_stay_under_the_mods():
+    async def go():
+        db, guild, shop = await open_shop()
+        one, two, mod = ShopMember(guild, 1, 3), ShopMember(guild, 2), ShopMember(guild, 3, 4)
+        price = ITEMS["color"].price
+        for who in (1, 2, 3):
+            await db.earn(who, gifted=price * 2)
+        await shop.buy_color(one, "Pink")
+        await shop.buy_color(two, "", f"#{COLORS['Pink']:06x}")
+        assert guild.names() == ["@everyone", "Viewers", "Prestige 1", "Master Prestige", "Color #F472B6", "Moderator", "Admin", "Bot", "Owner"]
+        assert one.roles[-1] is two.roles[-1] and await db.coins(1) == price  # one shared role
+        for who in (one, mod):  # already has it, or wouldn't see it
+            with pytest.raises(commands.BadArgument):
+                await shop.buy_color(who, "Pink")
+        await shop.buy_color(one, "Blue")
+        assert one.roles[-1].name == "Color #3B82F6" and "Color #F472B6" in guild.names() and await db.coins(1) == 0
+        with pytest.raises(commands.BadArgument):  # can't pay
+            await shop.buy_color(one, "Red")
+        await shop.buy_color(two, "off")
+        assert "Color #F472B6" not in guild.names() and not two.mine
+        await shop.buy_color(two, "Pink")  # off and on again costs nothing
+        assert two.roles[-1].name == "Color #F472B6" and await db.coins(2) == price
+        await db.close()
+    asyncio.run(go())
+
+
+def test_color_someone_already_paid_for_is_given_back_free():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        await db.earn(1, coins=ITEMS["color"].price)
+        await shop.buy_color(member, "Pink")
+        await guild.get_role(max(member.mine)).delete()
+        await shop.buy_color(member, "Pink")
+        assert member.roles[-1].name == "Color #F472B6" and await db.coins(1) == 0
+        await db.close()
+    asyncio.run(go())
+
+
+def test_failed_role_leaves_nothing_behind():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, before, price = ShopMember(guild, 1), guild.names(), ITEMS["role"].price
+        await db.earn(1, coins=price)
+        member.fail = forbidden()
+        for buy in (shop.buy_color(member, "Pink"), shop.buy_role(member, "Cool")):
+            with pytest.raises(discord.Forbidden):
+                await buy
+        member.fail = None
+        guild.edit_role_positions = AsyncMock(side_effect=forbidden())
+        with pytest.raises(discord.Forbidden):
+            await shop.buy_role(member, "Cool")
+        assert guild.names() == before and await db.coins(1) == price and not await db.all("SELECT * FROM perks")
+        for i in range(ROLE_LIMIT):
+            guild.by_id[1000 + i] = ShopRole(guild, 1000 + i, 1, f"r{i}")
+        with pytest.raises(commands.BadArgument):
+            await shop.buy_role(member, "Cool")
+        assert await db.coins(1) == price
+        await db.close()
+    asyncio.run(go())
+
+
+def test_own_role_lasts_a_month_and_can_be_extended():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, other = ShopMember(guild, 1), ShopMember(guild, 2)
+        await db.earn(1, coins=ITEMS["role"].price * 3)
+        await db.earn(2, coins=ITEMS["color"].price)
+        await shop.buy_color(other, "Pink")
+        await shop.buy_role(member, "Night Owl", "Gold", "", "🦉")
+        assert guild.names()[3:7] == ["Master Prestige", "Night Owl", "Color #F472B6", "Moderator"]
+        first = await shop.perk(1, "role")
+        await shop.buy_role(member, "Early Bird")
+        row = await shop.perk(1, "role")
+        assert row["role_id"] == first["role_id"] and 29 * 86400 < row["until"] - first["until"] < 31 * 86400
+        role = member.roles[-1]
+        assert (role.name, role.color.value, role.icon) == ("Early Bird", COLORS["Gold"], "🦉")
+        await shop.expire.coro(shop)
+        assert "Early Bird" in guild.names()
+        await db.run("UPDATE perks SET until = ? WHERE kind = 'role'", time.time() - 1)
+        await shop.expire.coro(shop)
+        assert "Early Bird" not in guild.names() and not member.mine and other.mine and not await shop.perk(1, "role")
+        assert "Early Bird" in member.send.call_args.args[0]
+        for icon in ("x", "<:pepe:1>"):
+            with pytest.raises(commands.BadArgument):
+                await shop.buy_role(member, "Back", icon=icon)
+        await shop.buy_role(member, "Back")  # staff delete it, so the next one is new
+        role = member.roles[-1]
+        await role.delete()
+        await shop.on_guild_role_delete(role)
+        assert not await shop.perk(1, "role") and await shop.perk(2, "color")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_own_role_never_looks_like_a_real_one():
+    guild = ShopGuild()
+    for name in ("Moderator", "🛡️ moderator", "Head Admin", "HeadAdmin", "A D M I N", "mod", "mods", "Admin1", "4dmin", "m0d", "Móderator",
+                 "Аdmin", "Моd", "Qwotuh's bestie", "realqwotuh", "Viewers!", "chads", "Level 5", "MasterPrestige", "Owner",
+                 "co-owner", "ᴍᴏᴅᴇʀᴀᴛᴏʀ", "ᴀᴅᴍɪɴ", "Admın", "\u039c\u039fD", "🅰🅳🅼🅸🅽", "Prestige 1²", "Master Prestigeé", "Viewers²", "Head Ad\ufe0fmin", "Trial M\u034fod", "Mođ", "Ｍｏｄ", "Mo​d", "​", "  ", "<:crown:123>"):
+        with pytest.raises(commands.BadArgument):
+            clean_name(guild, name, None)
+    for name in ("Bad Minion", "Badminton Champ", "Modern Art", "Debbie Downer", "Robot", "José", "🔥", "夜", "ᴠɪʙᴇs", "24:7 grind",
+                 "👨‍👩‍👧 family", "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"):
+        assert clean_name(guild, f" {name} ", None) == name
+    own = ShopRole(guild, 50, 1, "Night Owl")
+    guild.by_id[50], guild.by_id[51] = own, ShopRole(guild, 51, 1, "Игрок 1")
+    assert clean_name(guild, "Король 1", None) == "Король 1"
+    assert clean_name(guild, "night owl", own) == "night owl"
+
+
+def test_colors_people_type():
+    assert read_color("Pink") == COLORS["Pink"] and read_color("Pink", " 7c3aed ") == 0x7C3AED and read_color("", "#000000") == 1
+    assert read_color("") == 0
+    for wrong in ("#fff", "blurple", "#7C3AEDFF"):
+        with pytest.raises(commands.BadArgument):
+            read_color("", wrong)
+
+
+def test_order_is_settled_exactly_once():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, price = ShopMember(guild, 1), ITEMS["shoutout"].price
+        await db.earn(1, coins=price * 2 - 500, gifted=500)
+        order = lambda text, key="shoutout": shop.order(member, text, key)
+        with pytest.raises(commands.BadArgument):
+            await order("a slur")
+        await order("hi *mom* [me](https://x.co)")
+        assert guild.modlog.send.call_args.kwargs["silent"] and str(config.STREAMER_ID) not in guild.modlog.send.call_args.args[0]
+        with pytest.raises(commands.BadArgument):  # one at a time
+            await order("again")
+        assert await db.coins(1) == price
+        await shop.on_went_live()
+        reminder = guild.modlog.send.call_args
+        assert str(config.STREAMER_ID) in reminder.args[0] and "hi \\*mom\\*" in reminder.kwargs["embed"].description
+        assert "](https://x.co" not in reminder.kwargs["embed"].description
+        post = (await db.one("SELECT message_id FROM orders"))[0]
+        assert await shop.close_order(post, refund=True) and not await shop.close_order(post, refund=False)
+        data = await db.user(1)
+        assert (data["coins"], data["gifted"]) == (price * 2 - 500, 500)  # the same kinds of coins
+        await db.set("live", {"active": True})
+        await order("now")
+        assert str(config.STREAMER_ID) in guild.modlog.send.call_args.args[0] and not guild.modlog.send.call_args.kwargs["silent"]
+        post = (await db.one("SELECT message_id FROM orders"))[0]
+        await shop.on_raw_message_delete(NS(message_id=post + 1))
+        assert await db.coins(1) == price
+        await shop.on_raw_bulk_message_delete(NS(message_ids={post, 5}))
+        assert await db.coins(1) == price * 2
+        guild.modlog.send.side_effect = forbidden()
+        with pytest.raises(discord.Forbidden):
+            await order("third")
+        assert await db.coins(1) == price * 2 and not await db.all("SELECT * FROM orders")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_two_open_questions_never_charge_twice_for_one_rank():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        pressed = copy.copy(member)  # Discord's buttons only know the roles from when they were pressed
+        pressed.mine = frozenset()
+        await db.earn(1, coins=PRESTIGE_PRICE * 2)
+        questions = []
+        for _ in range(2):
+            click = press(shop, pressed, private=True)
+            await ShopButton("buy", "prestige").callback(click)
+            questions.append((click, click.followup.send.call_args.kwargs["view"]))
+        (click, first), (_, second) = questions
+        await first.yes.callback(press(shop, pressed, private=True))
+        with pytest.raises(commands.BadArgument, match="already have"):
+            await second.yes.callback(press(shop, pressed, private=True))
+        assert await db.coins(1) == PRESTIGE_PRICE
+        page = click.edit_original_response.call_args.kwargs
+        assert [b.item.label for b in page["view"].children][-1] == "Buy Prestige 2 for 100,000" and page["attachments"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_box_stays_private_in_a_private_shop():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        await db.earn(1, coins=BOX_PRICE * 2)
+        for private in (True, False):
+            click, yes = press(shop, member, private=private, opened_by=member), press(shop, member, private=True)
+            await ShopButton("buy", "box").callback(click)
+            with quick(), patch("random.choices", return_value=[1_000]):
+                await click.followup.send.call_args.kwargs["view"].yes.callback(yes)
+            assert yes.followup.send.call_args.kwargs["ephemeral"] is private
+            assert f"{await db.coins(1):,}" in click.edit_original_response.call_args.kwargs["content"]
+            await db.earn(1, coins=BOX_PRICE)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_order_never_gets_stuck_when_its_post_is_gone():
+    async def go():
+        db, guild, shop = await open_shop()
+        await db.earn(2, coins=ITEMS["emoji"].price)
+        await shop.order(ShopMember(guild, 2), "bigred", "emoji")
+        guild.posts.clear()
+        await shop.on_went_live()
+        assert await db.coins(2) == ITEMS["emoji"].price
+        guild.modlog.send.assert_awaited_once()
+        member, price = ShopMember(guild, 1), ITEMS["song"].price
+        await db.earn(1, coins=price)
+        await shop.order(member, "a song", "song")
+        guild.posts.clear()  # deleted while the bot was off
+        await shop.order(member, "another song", "song")  # paid with the refund
+        assert await db.coins(1) == 0 and len(await db.all("SELECT * FROM orders")) == 1
+        next(iter(guild.posts.values())).components = []  # already marked, but never saved
+        guild.modlog.send.reset_mock()
+        await shop.on_went_live()
+        guild.modlog.send.assert_not_called()
+        assert await db.coins(1) == 0 and not await db.all("SELECT * FROM orders")
+        await db.earn(1, coins=price)
+        await shop.order(member, "a third song", "song")
+        post = list(guild.posts.values())[-1]
+        post.components, post.embeds = [], [discord.Embed().set_footer(text="Refunded, marked by a mod")]
+        await shop.on_went_live()  # the refund was lost when an old backup was restored
+        assert await db.coins(1) == price and not await db.all("SELECT * FROM orders")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_bought_emoji_waits_for_a_mod_and_leaves_after_a_month():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, picture = ShopMember(guild, 1), io.BytesIO()
+        Image.new("RGB", (900, 600), "red").save(picture, "PNG")
+        upload = lambda data: NS(size=len(data), read=AsyncMock(return_value=data))
+        await db.earn(1, coins=ITEMS["emoji"].price * 2)
+        for name, data in (("no spaces", picture.getvalue()), ("qcoin", picture.getvalue()), ("fine", b"not a picture")):
+            with pytest.raises(commands.BadArgument):
+                await shop.buy_emoji(member, name, upload(data))
+        assert await db.coins(1) == ITEMS["emoji"].price * 2
+        await shop.buy_emoji(member, "bigred", upload(picture.getvalue()))
+        assert not guild.emojis
+        post = next(iter(guild.posts.values()))
+        make, guild.create_custom_emoji = guild.create_custom_emoji, AsyncMock(side_effect=forbidden())
+        with pytest.raises(discord.Forbidden):
+            await shop.close_order(post.id, False, post)
+        guild.create_custom_emoji = make
+        assert await shop.close_order(post.id, False, post)  # so it can be tried again
+        assert Image.open(io.BytesIO(guild.emojis[0].image)).size == (128, 85) and guild.emojis[0].name == "bigred"
+        with pytest.raises(commands.BadArgument):  # one each
+            await shop.buy_emoji(member, "second", upload(picture.getvalue()))
+        await db.run("UPDATE perks SET until = 1")
+        await shop.expire.coro(shop)
+        assert not guild.emojis and not await db.all("SELECT * FROM perks") and "bigred" in member.send.call_args.args[0]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_double_xp_and_coin_party():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        await db.earn(1, coins=ITEMS["boost"].price * 2 + ITEMS["party"].price * 2)
+        for _ in range(2):  # the second one adds on to the first
+            await shop.buy_boost(member)
+            await shop.buy_party(member)
+        now = time.time()
+        assert 47 * 3600 < (await shop.perk(1, "boost"))["until"] - now < 49 * 3600
+        assert 1.9 * 3600 < await db.get("double_until") - now < 2.1 * 3600 and await db.coins(1) == 0
+        assert guild.general.send.await_count == 2
+        await db.set("doublecoins", True)
+        with pytest.raises(commands.BadArgument, match="already on"):
+            await shop.buy_party(member)
+        await db.set("doublecoins", False)
+        shop.bot.is_home = lambda g: True
+        economy, say = Economy(shop.bot), AsyncMock()
+        with patch("random.randint", return_value=20):
+            await economy.chat(1, say)
+            await economy.chat(1, say)  # too soon
+        assert (await db.user(1))["xp"] == 40 and await db.coins(1) == 200
+        await db.close()
+    asyncio.run(go())
+
+
+def test_bought_roles_come_back_on_rejoin():
+    async def go():
+        db, guild, shop = await open_shop()
+        member = ShopMember(guild, 1)
+        await db.earn(1, coins=ITEMS["color"].price)
+        await shop.buy_color(member, "Pink")
+        await shop.add_boost(1)
+        member.mine = set()
+        ShopRole.is_assignable = lambda self: self < self.guild.me.top_role
+        cog = Welcome.__new__(Welcome)
+        cog.bot = NS(db=db, get_cog=lambda _: NS(give_tiers=AsyncMock()))
+        await cog.give_roles(member)
+        assert {r.name for r in member.roles} == {"Viewers", "Color #F472B6"}
+        await db.close()
+    asyncio.run(go())
+
+
+# --- games ---
+def quick():
+    """Games without the wait."""
+    return patch("cogs.games.asyncio.sleep", AsyncMock())
+
+
+def test_games_settle_before_the_animation():
+    async def go():
+        db, guild, shop = await open_shop()
+        games, member = shop.bot.get_cog("Games"), ShopMember(guild, 1)
+        await db.earn(1, coins=1000, gifted=5000)
+        shown_at = []
+
+        async def show(**what):
+            shown_at.append((await db.coins(1), [f.filename for f in what.get("attachments", [])], what.get("view")))
+        with quick(), patch("random.random", return_value=0.1):
+            await games.flip(member, 1000, show)
+        assert [s[:2] for s in shown_at] == [(7000, ["game.gif"]), (7000, ["result.png"])]
+        again = shown_at[-1][2]
+        stranger = NS(user=NS(id=2), response=NS(send_message=AsyncMock()))
+        assert not await again.interaction_check(stranger)
+        click = press(shop, member)
+        with quick(), patch("random.random", return_value=0.9):
+            await again.children[1].callback(click)  # double it
+            await again.children[1].callback(click)
+        assert await db.coins(1) == 5000 and click.edit_original_response.await_count == 2
+        await db.earn(1, coins=700)
+        with quick(), patch("random.random", return_value=0.9):
+            await games.flip(member, 100, show)
+            assert len(shown_at[-1][2].children) == 2
+            await games.flip(member, 400, show)
+        assert [b.label for b in shown_at[-1][2].children] == ["Flip again"]  # 200 left, so no doubling
+        with pytest.raises(commands.BadArgument):  # gift coins stay out of the games
+            await games.spin(member, 201, show)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_game_result_shows_even_if_the_animation_cannot():
+    async def go():
+        db, guild, shop = await open_shop()
+        games, member = shop.bot.get_cog("Games"), ShopMember(guild, 1)
+        await db.earn(1, coins=BOX_PRICE)
+        show = AsyncMock(side_effect=[forbidden(), None, None, None])
+        with quick(), patch("random.choices", side_effect=[[10_000], [["diamond"] * 3][0]]):
+            await games.open_box(member, show)
+            assert show.await_count == 2 and "10,000" in show.call_args.kwargs["content"] and await db.coins(1) == 10_000
+            await games.spin(member, 1000, show)
+        assert "20x" in show.call_args.kwargs["content"] and await db.coins(1) == 29_000
+        with quick(), patch("random.choices", return_value=[BOOST]):
+            await games.open_box(member, AsyncMock())
+        assert await shop.perk(1, "boost") and await db.coins(1) == 24_000
+        await db.set("shop_off", ["box"])
+        with pytest.raises(commands.BadArgument):  # also from the button under an earlier box
+            await games.open_box(member, AsyncMock())
+        assert await db.coins(1) == 24_000
+        await db.close()
+    asyncio.run(go())
+
+
+def test_bot_puts_up_its_picture_once():
+    async def go():
+        db = await memory_db()
+        bot = NS(db=db, user=NS(edit=AsyncMock(side_effect=[forbidden(), None])))
+        for _ in range(3):
+            await qwotuhbot.QwotuhBot.make_profile(bot)
+        assert bot.user.edit.await_count == 2  # tried again after the error, then never again
+        await db.close()
+    asyncio.run(go())
+
+
+def test_going_live_tells_the_shop_once():
+    async def go():
+        cog = Live.__new__(Live)
+        cog.bot, cog.last = MagicMock(), {}
+        cog.checkers = {"tiktok": NS(is_live=AsyncMock(return_value=True))}
+        cog.apply, cog.watch_checks = AsyncMock(side_effect=["announce", None, "resume"]), AsyncMock()
+        for _ in range(3):
+            await cog.poll.coro(cog)
+        cog.bot.dispatch.assert_called_once_with("went_live")
     asyncio.run(go())

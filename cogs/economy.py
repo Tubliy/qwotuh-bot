@@ -1,31 +1,20 @@
-"""Q Coins, levels and prestige. Chatting earns both coins and XP once a minute."""
+"""Q Coins and levels. Chatting here or on the TikTok live earns both coins and XP once a minute."""
 import asyncio
 import random
 import time
+from functools import partial
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from cogs.welcome import kept_roles
+from cogs.games import NOT_ENOUGH
 from core import cards, config, lookup
 
-EARN_EVERY = 60
-PRESTIGE_PRICE = 1_000_000
+EARN, EARN_EVERY = 100, 60  # coins, and the seconds in between
 DAILY = (1000, 2000, 2500, 3000, 3500, 4000, 5000, 6000)
 
-NOT_ENOUGH = "You don't have that many earned coins. Coins from TikTok gifts only work in the shop."
-
-
 LEVEL_ROLES = (5, 10, 25, 50)
-SLOTS = ("🍒", "🍋", "🍇", "🔔", "💎")
-
-
-def slot_payout(reels: list[str]) -> int:
-    """How many times the bet a spin pays. On average about 90% comes back, so it can't be farmed."""
-    if len(set(reels)) == 1:
-        return 20 if reels[0] == "💎" else 8
-    return 1 if len(set(reels)) == 2 else 0
 
 
 def level_for(xp: int) -> int:
@@ -40,52 +29,6 @@ def xp_for(level: int) -> int:
     return 50 * level * (level + 1)
 
 
-def prestige_name(n: int) -> str:
-    return "Master Prestige" if n == 10 else f"Prestige {n}"
-
-
-class Duel(discord.ui.View):
-    def __init__(self, db, host: discord.Member, rival: discord.Member, amount: int):
-        super().__init__(timeout=60)
-        self.db, self.host, self.rival, self.amount = db, host, rival, amount
-        self.message: discord.Message | None = None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user == self.rival:
-            return True
-        await interaction.response.send_message("This duel isn't yours.", ephemeral=True)
-        return False
-
-    async def on_timeout(self):
-        if self.message:
-            try:
-                await self.message.edit(content="Nobody showed up. Duel cancelled.", view=None)
-            except discord.HTTPException:
-                pass
-
-    @discord.ui.button(label="Accept", style=discord.ButtonStyle.success)
-    async def accept(self, interaction: discord.Interaction, _):
-        if self.is_finished():
-            return  # two quick clicks
-        self.stop()
-        # Bets are only taken now, so an unanswered duel never holds anyone's coins.
-        if not await self.db.spend(self.host.id, self.amount, earned_only=True):
-            return await interaction.response.edit_message(content=f"{self.host.mention} can't cover the bet.", view=None)
-        if not await self.db.spend(self.rival.id, self.amount, earned_only=True):
-            await self.db.earn(self.host.id, coins=self.amount)
-            return await interaction.response.edit_message(content=f"{self.rival.mention} can't cover the bet.", view=None)
-        winner = random.choice((self.host, self.rival))
-        await self.db.earn(winner.id, coins=self.amount * 2)
-        await interaction.response.edit_message(
-            content=f"⚔️ {winner.mention} won the duel and **{self.amount * 2:,}** {config.COIN}", view=None,
-        )
-
-    @discord.ui.button(label="Decline", style=discord.ButtonStyle.secondary)
-    async def decline(self, interaction: discord.Interaction, _):
-        self.stop()
-        await interaction.response.edit_message(content=f"{self.rival.mention} declined the duel.", view=None)
-
-
 class Economy(commands.Cog):
     """Q Coins and levels"""
 
@@ -95,26 +38,28 @@ class Economy(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if not self.bot.is_home(message.guild) or message.author.bot:
+        if self.bot.is_home(message.guild) and not message.author.bot:
+            await self.chat(message.author.id, partial(message.channel.send, delete_after=30))
+
+    async def chat(self, user_id: int, say) -> None:
+        """Coins and XP for talking, here or on the TikTok live. Once a minute for both together."""
+        now, db, guild = time.monotonic(), self.bot.db, self.bot.home
+        if now - self.last.get(user_id, -EARN_EVERY) < EARN_EVERY:
             return
-        user, now = message.author, time.monotonic()
-        if now - self.last.get(user.id, -EARN_EVERY) < EARN_EVERY:
-            return
-        self.last[user.id] = now
-        double = await self.bot.db.get("doublecoins", False) or await self.bot.db.get("double_until", 0) > time.time()
-        row = await self.bot.db.one("SELECT xp FROM users WHERE user_id = ?", user.id)
-        before = row["xp"] if row else 0
-        gained = random.randint(15, 25)
-        await self.bot.db.earn(user.id, coins=200 if double else 100, xp=gained)
+        self.last[user_id] = now
+        double = await db.get("doublecoins", False) or await db.get("double_until", 0) > time.time()
+        boosted = await db.one("SELECT 1 FROM perks WHERE user_id = ? AND kind = 'boost' AND until > ?", user_id, time.time())
+        before = (await db.user(user_id))["xp"]
+        gained = random.randint(15, 25) * (2 if boosted else 1)
+        await db.earn(user_id, coins=EARN * (2 if double else 1), xp=gained)
         level = level_for(before + gained)
         if level > level_for(before):
-            await self.bot.db.earn(user.id, coins=level * 500)
-            await message.channel.send(
-                f"{user.mention} hit **level {level}** and earned {level * 500:,} {config.COIN}", delete_after=30
-            )
-        roles = [lookup.role(message.guild, f"Level {n}") for n in LEVEL_ROLES if n <= level]
-        if new := [r for r in roles if r and r not in user.roles and r.is_assignable()]:  # also after a rejoin
-            await user.add_roles(*new, reason=f"Level {level}")
+            await db.earn(user_id, coins=level * 500)
+            await say(f"<@{user_id}> hit **level {level}** and earned {level * 500:,} {config.COIN}")
+        if member := guild.get_member(user_id):  # someone on the live may have left the server
+            roles = [lookup.role(guild, f"Level {n}") for n in LEVEL_ROLES if n <= level]
+            if new := [r for r in roles if r and r not in member.roles and r.is_assignable()]:  # also after a rejoin
+                await member.add_roles(*new, reason=f"Level {level}")
 
     @commands.hybrid_command()
     async def coins(self, ctx, member: discord.Member = None):
@@ -157,48 +102,10 @@ class Economy(commands.Cog):
         """Send coins to someone."""
         if member.bot or member == ctx.author:
             raise commands.BadArgument("Pick another member.")
-        if not await self.bot.db.spend(ctx.author.id, amount, earned_only=True):
+        if not await self.bot.db.spend(ctx.author.id, amount):
             raise commands.BadArgument(NOT_ENOUGH)
         await self.bot.db.earn(member.id, coins=amount)
         await ctx.send(f"{ctx.author.mention} sent **{amount:,}** {config.COIN} to {member.mention}")
-
-    @commands.hybrid_command()
-    @commands.cooldown(1, 5, commands.BucketType.user)
-    async def gamble(self, ctx, amount: commands.Range[int, 1]):
-        """Double or nothing, 48% to win."""
-        if not await self.bot.db.spend(ctx.author.id, amount, earned_only=True):
-            raise commands.BadArgument(NOT_ENOUGH)
-        if random.random() < 0.48:
-            await self.bot.db.earn(ctx.author.id, coins=amount * 2)
-            await ctx.send(f"🎰 You won **{amount:,}** {config.COIN}")
-        else:
-            await ctx.send(f"💀 You lost **{amount:,}** {config.COIN}")
-
-    @commands.hybrid_command()
-    @commands.cooldown(1, 5, commands.BucketType.user)
-    async def slots(self, ctx, amount: commands.Range[int, 1]):
-        """Spin the slots. Three of a kind pays 8x, diamonds 20x."""
-        if not await self.bot.db.spend(ctx.author.id, amount, earned_only=True):
-            raise commands.BadArgument(NOT_ENOUGH)
-        reels = random.choices(SLOTS, k=3)
-        times = slot_payout(reels)
-        if times:
-            await self.bot.db.earn(ctx.author.id, coins=amount * times)
-        result = {
-            0: f"You lost **{amount:,}** {config.COIN}", 1: "A pair. You get your bet back.",
-        }.get(times, f"You won **{amount * times:,}** {config.COIN}")
-        await ctx.send(f"{' | '.join(reels)}\n{result}")
-
-    @commands.hybrid_command()
-    @commands.cooldown(1, 15, commands.BucketType.user)
-    async def duel(self, ctx, member: discord.Member, amount: commands.Range[int, 1]):
-        """Challenge someone. Winner takes both bets."""
-        if member.bot or member == ctx.author:
-            raise commands.BadArgument("Pick another member.")
-        view = Duel(self.bot.db, ctx.author, member, amount)
-        view.message = await ctx.send(
-            f"{member.mention}, {ctx.author.mention} wants to duel for **{amount:,}** {config.COIN}. You have a minute.", view=view,
-        )
 
     @commands.hybrid_command()
     @app_commands.choices(by=[app_commands.Choice(name="Coins", value="coins"), app_commands.Choice(name="Level", value="xp")])
@@ -217,40 +124,6 @@ class Economy(commands.Cog):
             title="Top levels" if column == "xp" else "Richest members",
             description="\n".join(lines) or "Nobody yet.", color=config.AMBER,
         ))
-
-    @commands.hybrid_command()
-    async def shop(self, ctx):
-        """See what prestige costs."""
-        lines = [f"**{prestige_name(n)}**: {PRESTIGE_PRICE * n:,} {config.COIN}" for n in range(1, 11)]
-        embed = discord.Embed(title="Prestige shop", description="\n".join(lines), color=config.AMBER)
-        embed.set_footer(text="Buy with /buy and the prestige number, in order.")
-        await ctx.send(embed=embed)
-
-    @commands.hybrid_command()
-    @commands.cooldown(1, 10, commands.BucketType.user)
-    async def buy(self, ctx, prestige: commands.Range[int, 1, 10]):
-        """Buy your next prestige role."""
-        role = lookup.role(ctx.guild, prestige_name(prestige))
-        if not role:
-            raise commands.BadArgument("That prestige role isn't set up yet.")
-        owned = {lookup.plain(r.name) for r in ctx.author.roles}
-        if lookup.plain(role.name) in owned:
-            raise commands.BadArgument("You already have that one.")
-        if prestige > 1 and lookup.plain(prestige_name(prestige - 1)) not in owned:
-            raise commands.BadArgument(f"Buy {prestige_name(prestige - 1)} first.")
-        if role >= ctx.guild.me.top_role:
-            raise commands.BotMissingPermissions(["manage_roles"])
-        price = PRESTIGE_PRICE * prestige
-        if not await self.bot.db.spend(ctx.author.id, price):
-            raise commands.BadArgument(f"That costs {price:,} and you have {await self.bot.db.coins(ctx.author.id):,}.")
-        try:
-            await ctx.author.add_roles(role, reason="Bought with Q Coins")
-        except discord.HTTPException:
-            await self.bot.db.earn(ctx.author.id, gifted=price)  # refund, as shop-only coins
-            raise
-        # Saved now too, so it isn't lost if they leave while the bot is off.
-        await self.bot.db.set(f"roles:{ctx.author.id}", sorted({*kept_roles(ctx.author), role.name}))
-        await ctx.send(f"{ctx.author.mention} is now **{role.name}** 🎖️")
 
     @commands.hybrid_command()
     @commands.has_permissions(administrator=True)
