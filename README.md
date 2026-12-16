@@ -4,7 +4,7 @@ The utility bot for qwotuh's Discord server.
 
 | Part | What it does |
 | --- | --- |
-| Stream alerts | Checks TikTok every minute. When qwotuh goes live it pings Live Pings once, with the stream's real title, cover picture and viewer count from TikTok, then keeps the count fresh and closes the post when the stream ends. Twitch works too. `/live` `/golive` |
+| Stream alerts | Checks TikTok every minute. When qwotuh goes live it pings everyone once, with the stream's real title, cover picture and viewer count from TikTok, then keeps the count fresh and closes the post when the stream ends. Twitch works too. `/live` `/golive` |
 | TikTok gifts | Joins the live and turns gifts into Q Coins for linked members, with supporter roles, hype goals that start double coins, a watch bonus and a recap after each stream. `/link` `/unlink` `/gifters` `/hype` |
 | Server setup | `/setup server` previews the layout, gives you a backup file, then applies it when you press the button. It never deletes a channel. `/setup panels` reposts the rules, role picker and ticket panel |
 | Moderation | `/warn` `/note` `/timeout` `/untimeout` `/kick` `/ban` (for good or for a while) `/unban` `/history` `/delcase` `/clear` `/slowmode` `/lock` `/lockdown` `/role` `/nick`, plus automatic spam, invite and banned word handling. Members can right-click a message > Apps > Report message |

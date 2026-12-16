@@ -101,6 +101,9 @@ def test_failed_post_is_retried():
         guild.text_channels = [channel]
         assert await cog.apply(ON) == "announce"
         assert (await db.get("live"))["message"] == 9
+        sent = channel.send.call_args.kwargs
+        assert sent["content"].startswith("@everyone ") and sent["allowed_mentions"].everyone is True
+        assert await cog.apply(ON) is None and channel.send.call_count == 1  # everyone is pinged once per stream
         await db.close()
     asyncio.run(go())
 

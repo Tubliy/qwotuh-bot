@@ -266,7 +266,7 @@ class Server(commands.Cog):
         mods, viewers = roles.get(config.MOD_ROLE), roles.get(config.MEMBER_ROLE)
         can_ping = guild.me.guild_permissions.mention_everyone
         if not can_ping:
-            problems.append("I don't have Mention Everyone, so Live Pings won't notify anyone until I do")
+            problems.append("I don't have Mention Everyone, so the live alert won't notify anyone until I do")
 
         def staff_only(target) -> dict:
             """Hide from members, keeping every other permission already set there."""

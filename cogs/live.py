@@ -92,11 +92,12 @@ class Live(commands.Cog):
             if cover:
                 embed.set_image(url="attachment://live.jpg")
             message = await channel.send(
-                content=f"{role.mention if role else ''} **{config.TIKTOK_USER} went live!**".strip(),
+                # The role is in there too, for people who mute @everyone but picked Live Pings.
+                content=f"@everyone {role.mention if role else ''} **{config.TIKTOK_USER} went live!**",
                 embed=embed,
                 file=cover or discord.utils.MISSING,
                 view=links(state["platforms"]),
-                allowed_mentions=discord.AllowedMentions(roles=True),
+                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
             )
             state.update(message=message.id, channel=channel.id, cover=bool(cover))
             self.edited = now
@@ -180,7 +181,7 @@ class Live(commands.Cog):
         elif None in self.last.values() or not self.last:
             await ctx.send("I can't tell right now. Check the links.", view=links(list(URLS)))
         else:
-            await ctx.send("Not live at the moment. Grab the Live Pings role to hear first.", view=links(list(URLS)))
+            await ctx.send("Not live at the moment. You'll get a ping here when he is.", view=links(list(URLS)))
 
     @commands.hybrid_command()
     @commands.has_permissions(manage_guild=True)
