@@ -1,0 +1,296 @@
+"""Joins qwotuh's TikTok live, turns gifts into Q Coins and keeps the stream's hype going."""
+import asyncio
+import logging
+import re
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import commands, tasks
+from TikTokLive import TikTokLiveClient
+from TikTokLive.client.web.web_settings import WebDefaults
+from TikTokLive.events import CommentEvent, GiftEvent
+
+from core import config, lookup
+from core.db import LINK_MINUTES
+from core.live import IDLE, RESUME_WINDOW
+
+log = logging.getLogger("gifts")
+CODE = re.compile(r"\blink[\s-]*(\d{5})\b", re.I)
+WATCH_BONUS = 500  # once per stream, for a linked member who chats on the live
+TIERS = ((100, "Supporter"), (1_000, "Super Supporter"), (10_000, "Legend Supporter"))  # lifetime diamonds
+HYPE_GOALS = (1_000, 5_000, 10_000, 25_000, 50_000)  # diamonds in one stream
+HYPE_MINUTES = 15
+RETRY = (60, 120, 300, 600)
+
+
+def bar(have: int, need: int, width: int = 14) -> str:
+    filled = min(width, width * have // need)
+    return "█" * filled + "░" * (width - filled)
+
+
+class Gifts(commands.Cog):
+    """TikTok gifts"""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.client: TikTokLiveClient | None = None
+        self.stream = 0
+        self.chatted: set[str] = set()  # TikTok ids already handled for the watch bonus this stream
+        self.fails, self.retry_at = 0, 0.0
+        self.hype_lock = asyncio.Lock()
+        if config.EULER_API_KEY:
+            WebDefaults.tiktok_sign_api_key = config.EULER_API_KEY
+
+    async def cog_load(self):
+        self.watch.start()
+
+    async def cog_unload(self):
+        self.watch.cancel()
+        await self.leave()
+
+    # --- connection ---
+    @tasks.loop(seconds=20)
+    async def watch(self):
+        """Stay in the live while there is one."""
+        try:
+            state = {**IDLE, **await self.bot.db.get("live", IDLE)}
+            if state["active"] and "tiktok" in state["platforms"]:
+                if self.stream != int(state["started"]):
+                    await self.recap(self.stream)  # only matters if a new stream replaced one nobody closed
+                    self.stream = int(state["started"])
+                    self.chatted.clear()
+                    self.fails, self.retry_at = 0, 0.0
+                if not (self.client and self.client.connected) and time.time() >= self.retry_at:
+                    await self.join()
+            else:
+                await self.leave()
+                if not state["active"] and time.time() - state["ended"] > RESUME_WINDOW:  # it can't resume any more
+                    await self.recap(int(state["started"]))
+                    self.stream = 0  # done, so the next stream can't post it again
+        except Exception:
+            log.exception("TikTok watch round failed")
+
+    @watch.before_loop
+    async def ready(self):
+        await self.bot.wait_until_ready()
+
+    async def join(self) -> None:
+        await self.leave()
+        client = TikTokLiveClient(unique_id=f"@{config.TIKTOK_USER}")
+        client.add_listener(GiftEvent, self.on_gift)
+        client.add_listener(CommentEvent, self.on_comment)
+        try:
+            task = await client.start(process_connect_events=False)
+            for _ in range(150):  # start() returns before TikTok has accepted the connection
+                if client.connected or task.done():
+                    break
+                await asyncio.sleep(0.2)
+            if not client.connected:
+                refused = task.exception() if task.done() and not task.cancelled() else None
+                raise refused or ConnectionError("TikTok didn't accept the connection")
+        except Exception as e:
+            self.retry_at = time.time() + RETRY[min(self.fails, len(RETRY) - 1)]
+            self.fails += 1
+            log.warning("Couldn't join the TikTok live (%s: %s)", type(e).__name__, e)
+            await self.discard(client)
+            return
+        self.client, self.fails = client, 0
+        log.info("Joined the TikTok live")
+
+    async def leave(self) -> None:
+        client, self.client = self.client, None
+        if client:
+            await self.discard(client)
+
+    @staticmethod
+    async def discard(client) -> None:
+        try:
+            await client.disconnect(close_client=True)
+        except Exception as e:
+            log.debug("Closing the TikTok client: %s", e)
+
+    # --- events from the live ---
+    async def on_gift(self, event) -> None:
+        try:
+            await self.take_gift(event)
+        except Exception:
+            log.exception("Gift not handled")
+
+    async def take_gift(self, event) -> None:
+        if event.streaking or not event.gift or not event.user:
+            return  # a combo is counted once, when it ends
+        to = getattr(event.to_user, "display_id", "") if event.to_user else ""
+        if to and to.lower() != config.TIKTOK_USER.lower():
+            return  # sent to a guest on the live
+        count = max(1, event.repeat_count)
+        diamonds = count * event.gift.diamond_count
+        if diamonds <= 0:
+            return
+        sender, handle = str(event.user.id), event.user.display_id or "someone"
+        key = str(getattr(event.common, "msg_id", 0) or f"{sender}-{time.time()}")
+        if not await self.bot.db.add_gift(key, self.stream, sender, handle, event.gift.name, count, diamonds):
+            return
+        user_id = await self.bot.db.linked(sender)
+        if user_id:
+            await self.pay(user_id, sender)
+        if diamonds >= config.GIFT_SHOUT_MIN:
+            amount = f"{diamonds * config.COINS_PER_DIAMOND:,} {config.COIN}"
+            who = f"<@{user_id}> gets {amount}" if user_id else f"{amount} waiting. Claim it with `/link`"
+            await self.say(f"🎁 **{discord.utils.escape_markdown(handle)}** sent {count}x {event.gift.name}. {who}")
+        async with self.hype_lock:  # two gifts at once must not both announce a goal
+            await self.check_hype()
+
+    async def on_comment(self, event) -> None:
+        try:
+            if event.user:
+                await self.take_comment(str(event.user.id), event.user.display_id or "", event.content or "")
+        except Exception:
+            log.exception("Comment not handled")
+
+    async def take_comment(self, sender: str, handle: str, text: str) -> None:
+        if match := CODE.search(text):
+            user_id = await self.bot.db.use_link_code(match[1], sender, handle)
+            if user_id:
+                self.chatted.discard(sender)
+                diamonds = await self.pay(user_id, sender)
+                extra = f" Your earlier gifts paid **{diamonds * config.COINS_PER_DIAMOND:,}** {config.COIN}." if diamonds else ""
+                await self.tell(user_id, f"Linked to TikTok **@{handle}**. Your gifts now turn into Q Coins.{extra}")
+        if sender in self.chatted:
+            return
+        self.chatted.add(sender)
+        if user_id := await self.bot.db.linked(sender):
+            first = await self.bot.db.run("INSERT OR IGNORE INTO attendance VALUES (?, ?)", self.stream, user_id)
+            if first.rowcount == 1:
+                await self.bot.db.earn(user_id, coins=WATCH_BONUS)
+
+    # --- rewards ---
+    async def pay(self, user_id: int, tiktok_id: str) -> int:
+        diamonds = await self.bot.db.pay_gifts(user_id, tiktok_id)
+        if diamonds:
+            await self.give_tiers(user_id)
+        return diamonds
+
+    async def give_tiers(self, user_id: int) -> None:
+        guild = self.bot.home
+        member = guild.get_member(user_id) if guild else None
+        if not member:
+            return
+        total = (await self.bot.db.user(user_id))["diamonds"]
+        earned = [lookup.role(guild, name) for need, name in TIERS if total >= need]
+        new = [r for r in earned if r and r not in member.roles]
+        if not new:
+            return
+        try:
+            await member.add_roles(*new, reason="TikTok gifts")
+            await self.say(f"💜 {member.mention} is now a **{new[-1].name}**")
+        except discord.HTTPException as e:
+            log.warning("Supporter role not given: %s", e)
+
+    async def check_hype(self) -> None:
+        total = await self.bot.db.stream_diamonds(self.stream)
+        hype = await self.bot.db.get("hype", {})
+        reached = hype.get("reached", 0) if hype.get("stream") == self.stream else 0
+        goals = sum(total >= g for g in HYPE_GOALS)
+        if goals <= reached:
+            return
+        await self.bot.db.set("hype", {"stream": self.stream, "reached": goals})
+        until = max(time.time(), await self.bot.db.get("double_until", 0)) + HYPE_MINUTES * 60
+        await self.bot.db.set("double_until", until)
+        await self.say(
+            f"🔥 **Hype goal {goals} hit!** {HYPE_GOALS[goals - 1]:,} diamonds this stream. "
+            f"Double coins for everyone until <t:{int(until)}:t>."
+        )
+
+    async def recap(self, stream: int) -> None:
+        if not stream or await self.bot.db.get("recap") == stream:
+            return
+        await self.bot.db.set("recap", stream)
+        rows = await self.bot.db.all(
+            "SELECT handle, SUM(diamonds) d, MAX(paid_to) who FROM gifts WHERE stream = ? "
+            "GROUP BY tiktok_id ORDER BY d DESC", stream,
+        )
+        if not rows:
+            return
+        total = sum(r["d"] for r in rows)
+        embed = discord.Embed(title="Stream recap", color=config.VIOLET, description="\n".join(
+            f"**{i}.** {f'<@{r[2]}>' if r['who'] else '@' + discord.utils.escape_markdown(r['handle'])}: {r['d']:,} 💎"
+            for i, r in enumerate(rows[:5], 1)
+        ))
+        embed.add_field(name="Gifters", value=f"{len(rows):,}")
+        embed.add_field(name="Diamonds", value=f"{total:,}")
+        if waiting := sum(r["d"] for r in rows if not r["who"]):
+            embed.set_footer(text=f"{waiting * config.COINS_PER_DIAMOND:,} Q Coins are unclaimed. Use /link to get yours.")
+        await self.say(embed=embed)
+
+    async def say(self, text: str | None = None, **extra) -> None:
+        guild = self.bot.home
+        channel = guild and (lookup.channel(guild, "stream") or lookup.channel(guild, "live"))
+        if channel:
+            try:
+                await channel.send(text, allowed_mentions=discord.AllowedMentions.none(), **extra)
+            except discord.HTTPException as e:
+                log.warning("Couldn't post in #%s: %s", channel, e)
+
+    async def tell(self, user_id: int, text: str) -> None:
+        try:
+            user = self.bot.get_user(user_id) or await self.bot.fetch_user(user_id)
+            await user.send(text)
+        except discord.HTTPException:
+            pass  # DMs closed
+
+    # --- commands ---
+    @commands.hybrid_command()
+    @commands.cooldown(1, 15, commands.BucketType.user)
+    async def link(self, ctx: commands.Context):
+        """Connect your TikTok so your gifts turn into Q Coins."""
+        code = await self.bot.db.new_link_code(ctx.author.id)
+        text = (
+            f"Type this in qwotuh's TikTok live chat:\n# link {code}\n"
+            f"It works for {LINK_MINUTES} minutes, only while he's live. Gifts you already sent count too."
+        )
+        await ctx.send(text, ephemeral=True)  # someone else could use a code they can see
+
+    @commands.hybrid_command()
+    async def unlink(self, ctx: commands.Context):
+        """Disconnect your TikTok. You keep your coins."""
+        gone = await self.bot.db.run("DELETE FROM links WHERE user_id = ?", ctx.author.id)
+        await ctx.send("TikTok unlinked." if gone.rowcount else "You don't have a TikTok linked.", ephemeral=True)
+
+    @commands.hybrid_command()
+    @app_commands.choices(when=[
+        app_commands.Choice(name="This stream", value="stream"), app_commands.Choice(name="All time", value="all"),
+    ])
+    async def gifters(self, ctx: commands.Context, when: str = "all"):
+        """Top gifters, this stream or all time."""
+        stream = int((await self.bot.db.get("live", IDLE))["started"])
+        where, args = ("WHERE stream = ?", (stream,)) if when == "stream" else ("", ())
+        rows = await self.bot.db.all(
+            f"SELECT handle, SUM(diamonds) d, MAX(paid_to) who FROM gifts {where} GROUP BY tiktok_id ORDER BY d DESC LIMIT 10",
+            *args,
+        )
+        lines = [
+            f"**{i}.** {f'<@{r[2]}>' if r['who'] else '@' + discord.utils.escape_markdown(r['handle'])}: {r['d']:,} 💎"
+            for i, r in enumerate(rows, 1)
+        ]
+        embed = discord.Embed(title="Top gifters", description="\n".join(lines) or "Nobody yet.", color=config.CORAL)
+        embed.set_footer(text=f"1 diamond = {config.COINS_PER_DIAMOND} Q Coins. Use /link to connect your TikTok.")
+        await ctx.send(embed=embed)
+
+    @commands.hybrid_command()
+    async def hype(self, ctx: commands.Context):
+        """How close this stream is to double coins for everyone."""
+        state = {**IDLE, **await self.bot.db.get("live", IDLE)}
+        until = await self.bot.db.get("double_until", 0)
+        lines = [f"Double coins until <t:{int(until)}:t>."] if until > time.time() else []
+        if state["active"]:
+            total = await self.bot.db.stream_diamonds(int(state["started"]))
+            goal = next((g for g in HYPE_GOALS if g > total), None)
+            lines.append(f"`{bar(total, goal)}` {total:,} / {goal:,} 💎 to the next goal" if goal else "Every goal is done. 🔥")
+        await ctx.send(embed=discord.Embed(
+            title="Stream hype", description="\n".join(lines) or "Starts when qwotuh goes live.", color=config.CORAL,
+        ))
+
+
+async def setup(bot):
+    await bot.add_cog(Gifts(bot))

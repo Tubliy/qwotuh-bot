@@ -1,120 +1,122 @@
+"""qwotuhbot: run with `python qwotuhbot.py`. Settings live in .env (see .env.example)."""
+import logging
+
 import discord
-from discord.ext import commands, tasks
-from discord.ui import Button, View
-import os
-import asyncio
-from dotenv import load_dotenv
+from discord import app_commands
+from discord.ext import commands
+
+from core import config
+from core.db import Database
+
+COGS = (
+    "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "giveaways",
+    "community", "voice", "utility", "fun",
+)
+log = logging.getLogger("bot")
 
 
-class Main(commands.Bot):
+def explain(error: Exception) -> str | None:
+    """What to tell the person. None means it's a real bug."""
+    if isinstance(error, (commands.CommandOnCooldown, app_commands.CommandOnCooldown)):
+        return f"Slow down. Try again in {error.retry_after:.0f}s."
+    # Before CheckFailure, because BotMissingPermissions is one.
+    if isinstance(error, (discord.Forbidden, commands.BotMissingPermissions, app_commands.BotMissingPermissions)):
+        return "I'm missing a permission for that, or that person's role is above mine."
+    if isinstance(error, (commands.CheckFailure, app_commands.CheckFailure)):
+        return "You don't have permission to use that."
+    if isinstance(error, app_commands.TransformerError):
+        return "I couldn't find that. They may have left the server."
+    if isinstance(error, commands.UserInputError):
+        return f"{error} Try `/help`."
+    return None
+
+
+class QwotuhBot(commands.Bot):
     def __init__(self):
-     intents = discord.Intents.default()
-     intents.members = True
-     intents.message_content = True
-     super().__init__(command_prefix="!", intents=intents)
-     
-     self.owner = 400402306836856833
-     self.moderation = None
-     self.tasks = None
-     self.qcoins = None
-     
-    
-     
-    async def setup_hook(self):
-        owner_user = await self.fetch_user(self.owner)
-        await owner_user.send("Cogs loaded:")
-        for filename in os.listdir("./cogs"):
-             if filename.endswith(".py"):
-                await self.load_extension(f"cogs.{filename[:-3]}")  
-                await owner_user.send(f"\n{filename}")  
-   
-    async def on_message(self, message):
-        if message.author == self.user:
-          return
-      
-        if self.moderation:
-            await self.moderation.check_message(message)
-            
-        if self.tasks:
-            await self.tasks.check_live_message(message)
-            
-        if self.qcoins:
-            await self.qcoins.collect_coins(message)
-                
-        await self.process_commands(message)
-        
-    
-    async def on_member_join(self, member):
-        if member.bot:
-         return
-    
-        channel = discord.utils.get(member.guild.text_channels, name = "welcome")
-        
-        if not channel:
-            print("Welcome channel not found!")
-            return
-        
-        custom_image_url = "https://cdn.discordapp.com/attachments/1297471194861273150/1308363082728472576/qwotuh.png"
-        
-        avatar_url = member.avatar.url if member.avatar else member.default_avatar.url
-        
-        embed = discord.Embed(
-            title="🎉 Welcome to the Server! 🎉",
-            description=f"Hello {member.mention}, we're so glad you made it!",
-            color=discord.Color.green()
+        intents = discord.Intents.default()
+        intents.members = True
+        intents.message_content = True
+        super().__init__(
+            command_prefix=commands.when_mentioned,  # required by the library, never used: see on_message
+            intents=intents,
+            help_command=None,
+            owner_id=config.OWNER_ID,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False),
         )
-        embed.add_field(name="What to do next?", value="Check out the rules and introduce yourself", inline=False)
-        embed.set_thumbnail(url=avatar_url)
-        embed.set_image(url=custom_image_url)
-        embed.set_footer(text=f"Welcome to {member.guild.name}!")
-        
-        
-        try:
-            await asyncio.sleep(5)
-            await channel.send(embed=embed)
-        except discord.Forbidden:
-            print("Bot doesn't have permissions to welcome channel.")
-            
-        role = discord.utils.get(member.guild.roles, name = "Viewers")
-        
-        if role:
-            try:
-                await member.add_roles(role)
-                owner_user = await self.fetch_user(self.owner)
-                await owner_user.send(f"{member.mention}, has joined {member.guild.name}.")
-            except discord.Forbidden:
-                print("Bot doesn't have permission to manage roles.")
-            except Exception as e:
-                print(f"Error assigning roles {e}.")
-        else:
-            print("Role Viewers not found.")
-               
-        try:
-           await member.send(
-            f"Welcome to **{member.guild.name}**, {member.mention}! 🎉\n\n"
-            "We're thrilled to have you here! Make sure to check out the rules and introduce yourself."
-        )
-        except discord.Forbidden:
-            print(f"Could not send a DM to {member.name}.")
-                
-        
-    async def on_ready(self):
-        
-        owner_user = await self.fetch_user(self.owner)
-        if owner_user:
-            try:
-                await owner_user.send("Qwotuhbot is now online.")
-            except discord.Forbidden:
-                print("Couldn't dm the owner.")
-        
-if __name__ == "__main__":
-    load_dotenv("bot.env")
-    TOKEN = os.getenv("DISCORD_TOKEN")
-    bot = Main()
-    bot.remove_command("help")
-    bot.run(TOKEN)
-        
-        
-     
+        self.db = Database(config.DATA_DIR / "qwotuh.db")
+        # Without this, someone could add the bot to their own server and print coins there.
+        self.add_check(lambda ctx: self.is_home(ctx.guild))
+        self.tree.error(self.on_slash_error)
 
-        
+    @property
+    def home(self) -> discord.Guild | None:
+        """The server this bot belongs to."""
+        return self.get_guild(config.GUILD_ID)
+
+    def is_home(self, guild: discord.Guild | None) -> bool:
+        return guild is not None and guild.id == config.GUILD_ID
+
+    async def setup_hook(self):
+        await self.db.connect()
+        if moved := await self.db.import_old_coins(config.DATA_DIR / "qcoins.json"):
+            log.info("Imported %s balances from the old bot", moved)
+        for cog in COGS:
+            await self.load_extension(f"cogs.{cog}")
+        guild = discord.Object(config.GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        try:
+            await self.tree.sync(guild=guild)
+        except discord.Forbidden:
+            raise SystemExit(f"Can't reach server {config.GUILD_ID}. Check GUILD_ID, and that the bot was added there.")
+
+    async def on_message(self, message: discord.Message):
+        """Slash commands only, so messages are never read as commands."""
+
+    async def on_ready(self):
+        log.info("Online as %s in %s", self.user, self.home or "no server. Check GUILD_ID")
+        await self.change_presence(
+            activity=discord.Activity(type=discord.ActivityType.watching, name="for the next stream | /help")
+        )
+
+    async def on_command_error(self, ctx: commands.Context, error: Exception):
+        while (inner := getattr(error, "original", None)) is not None:
+            error = inner
+        if not self.is_home(ctx.guild):
+            return
+        text = explain(error)
+        if text is None:
+            log.error("Command %s failed", ctx.command, exc_info=error)
+            text = "Something broke on my side. It's been logged."
+        try:
+            await ctx.send(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    async def on_slash_error(self, interaction: discord.Interaction, error: Exception):
+        while (inner := getattr(error, "original", None)) is not None:
+            error = inner
+        text = explain(error)
+        if text is None:
+            log.error("Slash command failed", exc_info=error)
+            text = "Something broke on my side. It's been logged."
+        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
+        try:
+            await send(text, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    async def close(self):
+        await super().close()
+        await self.db.close()
+
+
+def main():
+    if not config.TOKEN:
+        raise SystemExit("Set DISCORD_TOKEN in the host's settings, or copy .env.example to .env and fill it in.")
+    discord.utils.setup_logging(level=logging.INFO)
+    log.info("Saving data in %s", config.DATA_DIR)
+    QwotuhBot().run(config.TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

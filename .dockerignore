@@ -1,0 +1,12 @@
+.env
+*.env
+data
+.git
+tests
+images
+assets/logo.gif
+assets/banner.png
+assets/logo.png
+**/__pycache__
+assets/source
+assets/make_icon.py

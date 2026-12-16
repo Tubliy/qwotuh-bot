@@ -1,0 +1,200 @@
+"""Posts one announcement when qwotuh goes live on TikTok or Twitch, and closes it after."""
+import asyncio
+import io
+import logging
+import time
+
+import aiohttp
+import discord
+from discord.ext import commands, tasks
+
+from core import config, lookup
+from core.live import IDLE, TikTok, Twitch, step
+
+log = logging.getLogger("live")
+URLS = {
+    "tiktok": f"https://www.tiktok.com/@{config.TIKTOK_USER}/live",
+    "twitch": f"https://www.twitch.tv/{config.TWITCH_USER}",
+}
+REFRESH = 5 * 60  # how often the viewer count on the post is updated
+LABELS = {"tiktok": "Watch on TikTok", "twitch": "Watch on Twitch"}
+
+
+def links(platforms: list[str]) -> discord.ui.View:
+    view = discord.ui.View(timeout=None)
+    for p in platforms:
+        view.add_item(discord.ui.Button(label=LABELS[p], url=URLS[p]))
+    return view
+
+
+class Live(commands.Cog):
+    """Stream alerts"""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.last: dict[str, bool | None] = {}
+        self.edited = 0.0
+        self.tiktok = self.twitch = None
+        self.lock = asyncio.Lock()  # a poll and /golive at once must not both announce
+
+    async def cog_load(self):
+        self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
+        self.twitch = Twitch(config.TWITCH_USER, self.http)
+        self.tiktok = TikTok(config.TIKTOK_USER)
+        self.checkers = {"tiktok": self.tiktok, "twitch": self.twitch}
+        self.poll.start()
+
+    async def cog_unload(self):
+        self.poll.cancel()
+        await self.http.close()
+
+    @tasks.loop(seconds=config.LIVE_POLL_SECONDS)
+    async def poll(self):
+        try:
+            self.last = {name: await c.is_live() for name, c in self.checkers.items()}
+            await self.apply(self.last)
+        except Exception:  # one bad round must not stop the loop for good
+            log.exception("Live check round failed")
+
+    @poll.before_loop
+    async def ready(self):
+        await self.bot.wait_until_ready()
+
+    async def apply(self, status: dict[str, bool | None], manual: bool = False) -> str | None:
+        async with self.lock:
+            return await self._apply(status, manual)
+
+    async def _apply(self, status: dict[str, bool | None], manual: bool) -> str | None:
+        guild = self.bot.home
+        if not guild:
+            return "no_channel"
+        before = {**IDLE, **await self.bot.db.get("live", IDLE)}
+        now = time.time()
+        room = self.tiktok.stream if self.tiktok and status.get("tiktok") else {}
+        action, state = step(before, status, now, manual, min(room.get("started", 0), now))
+        if action == "announce" and now - 86400 < room.get("started", 0) < now:
+            state["started"] = room["started"]  # when the stream really began, not when it was noticed
+        if state["active"]:
+            state["title"] = room.get("title") or state["title"]
+            state["peak"] = max(state["peak"], room.get("viewers", 0))
+        if manual and action != "announce" and not await self.edit(guild, state):
+            action = "announce"  # the post is gone, so /golive makes a new one for the same stream
+        if action == "announce":
+            channel = lookup.channel(guild, "live") or lookup.channel(guild, "announcements")
+            if not channel:
+                log.error("No live-now or announcements channel to post in")
+                return "no_channel"  # state is not saved, so the next round tries again
+            if before["active"] and before["message"]:  # an old post nobody closed
+                await self.edit(guild, {**before, "active": False, "ended": before["seen"]})
+            role = lookup.role(guild, config.LIVE_PING_ROLE)
+            cover = await self.cover(room.get("cover", ""))
+            embed = self.embed(state)
+            if cover:
+                embed.set_image(url="attachment://live.jpg")
+            message = await channel.send(
+                content=f"{role.mention if role else ''} **{config.TIKTOK_USER} went live!**".strip(),
+                embed=embed,
+                file=cover or discord.utils.MISSING,
+                view=links(state["platforms"]),
+                allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+            state.update(message=message.id, channel=channel.id, cover=bool(cover))
+            self.edited = now
+        elif action or state["active"] and now - self.edited >= REFRESH:
+            self.edited = now
+            await self.edit(guild, state)
+        await self.bot.db.set("live", state)
+        return action
+
+    async def cover(self, url: str) -> discord.File | None:
+        """TikTok's cover links stop working after a while, so the picture goes in the post itself."""
+        if not url.startswith("https://"):
+            return None
+        try:
+            async with self.http.get(url) as r:
+                r.raise_for_status()
+                data = await r.read()
+            return discord.File(io.BytesIO(data), "live.jpg") if 0 < len(data) <= 8_000_000 else None
+        except Exception as e:
+            log.warning("Stream cover not loaded: %s", type(e).__name__)
+            return None
+
+    async def edit(self, guild: discord.Guild, state: dict) -> bool:
+        """Update the post. False if it's gone."""
+        channel = guild.get_channel(state["channel"])
+        if not channel:
+            return False
+        try:
+            message = channel.get_partial_message(state["message"])
+            if state["active"]:
+                await message.edit(embed=self.embed(state), view=links(state["platforms"]))
+            else:
+                state["cover"] = False  # the picture goes when the stream does
+                await message.edit(embed=self.embed(state), view=None, attachments=[])
+        except discord.NotFound:
+            log.info("The live announcement was deleted by hand")
+            return False
+        return True
+
+    def embed(self, state: dict) -> discord.Embed:
+        started = int(state["started"])
+        if not state["active"]:
+            minutes = int(state["ended"] - started) // 60  # 0 when no check ever confirmed the stream
+            length = f"Live for {minutes // 60}h {minutes % 60}m. " if minutes > 0 else ""
+            embed = discord.Embed(
+                title="Stream ended",
+                description=f"{length}Thanks for pulling up.",
+                color=0x4B5563,
+            )
+            if state.get("title"):
+                embed.add_field(name="Stream", value=state["title"][:1000], inline=False)
+            if state.get("peak"):
+                embed.add_field(name="Most viewers", value=f"{state['peak']:,}")
+            return embed
+        stream = self.twitch.stream if self.twitch and "twitch" in state["platforms"] else {}
+        embed = discord.Embed(
+            title=(state.get("title") or stream.get("title") or f"{config.TIKTOK_USER} is live now")[:256],
+            description=f"Started <t:{started}:R>",
+            url=URLS[state["platforms"][0]],
+            color=config.CORAL,
+        )
+        if stream.get("game_name"):
+            embed.add_field(name="Playing", value=stream["game_name"])
+        viewers = (self.tiktok.stream.get("viewers", 0) if self.tiktok else 0) + stream.get("viewer_count", 0)
+        if viewers:
+            embed.add_field(name="Watching", value=f"{viewers:,}")
+        if state.get("cover"):
+            embed.set_image(url="attachment://live.jpg")
+        elif stream.get("thumbnail_url"):
+            image = stream["thumbnail_url"].replace("{width}", "1280").replace("{height}", "720")
+            embed.set_image(url=f"{image}?t={started}")
+        return embed
+
+    @commands.hybrid_command()
+    async def live(self, ctx: commands.Context):
+        """Is qwotuh live right now?"""
+        on = [p for p, s in self.last.items() if s]
+        if on:
+            title = self.tiktok.stream.get("title") if "tiktok" in on else ""
+            await ctx.send(f"Live right now{': **' + discord.utils.escape_markdown(title) + '**' if title else '.'}", view=links(on))
+        elif None in self.last.values() or not self.last:
+            await ctx.send("I can't tell right now. Check the links.", view=links(list(URLS)))
+        else:
+            await ctx.send("Not live at the moment. Grab the Live Pings role to hear first.", view=links(list(URLS)))
+
+    @commands.hybrid_command()
+    @commands.has_permissions(manage_guild=True)
+    @discord.app_commands.default_permissions(manage_guild=True)
+    async def golive(self, ctx: commands.Context):
+        """Post the live announcement now, without waiting for the automatic check."""
+        action = await self.apply({"tiktok": True, "twitch": self.last.get("twitch")}, manual=True)
+        await ctx.send({
+            "announce": "Posted.",
+            "no_channel": "I couldn't find a live-now or announcements channel to post in.",
+            "resume": "Reopened the last post. No new ping, since it ended minutes ago.",
+            "update": "Updated the post that's already up. No new ping.",
+        }.get(action, "An announcement is already up."), ephemeral=True)
+
+
+async def setup(bot):
+    await bot.add_cog(Live(bot))

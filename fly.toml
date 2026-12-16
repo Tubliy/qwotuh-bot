@@ -1,0 +1,14 @@
+# No [http_service]: the bot only makes outgoing connections, so it never sleeps.
+app = "qwotuhbot"
+primary_region = "iad"
+
+[mounts]
+  source = "data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+
+[[restart]]
+  policy = "always"
