@@ -9,7 +9,7 @@ from core import config
 from core.db import Database
 
 COGS = (
-    "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "giveaways",
+    "health", "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "giveaways",
     "community", "voice", "utility", "fun",
 )
 log = logging.getLogger("bot")
@@ -44,6 +44,7 @@ class QwotuhBot(commands.Bot):
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False),
         )
         self.db = Database(config.DATA_DIR / "qwotuh.db")
+        self.last_seen = 0.0  # when the bot was last running, before this start
         # Without this, someone could add the bot to their own server and print coins there.
         self.add_check(lambda ctx: self.is_home(ctx.guild))
         self.tree.error(self.on_slash_error)
@@ -60,6 +61,7 @@ class QwotuhBot(commands.Bot):
         await self.db.connect()
         if moved := await self.db.import_old_coins(config.DATA_DIR / "qcoins.json"):
             log.info("Imported %s balances from the old bot", moved)
+        self.last_seen = await self.db.get("last_seen", 0)
         for cog in COGS:
             await self.load_extension(f"cogs.{cog}")
         guild = discord.Object(config.GUILD_ID)
@@ -71,6 +73,39 @@ class QwotuhBot(commands.Bot):
 
     async def on_message(self, message: discord.Message):
         """Slash commands only, so messages are never read as commands."""
+
+    def find_coin(self) -> None:
+        """By name, so swapping the emoji in Discord is all it takes to change it everywhere."""
+        emoji = discord.utils.get(self.home.emojis, name=config.COIN_NAME) if self.home else None
+        config.COIN = str(emoji or "🪙")
+
+    async def make_coin(self) -> None:
+        """Upload the coin if the server has none, or only the first one. An emoji's picture can't be changed."""
+        emoji = discord.utils.get(self.home.emojis, name=config.COIN_NAME) if self.home else None
+        if not self.home or emoji and emoji.id != config.OLD_COIN_ID:
+            return
+        try:
+            picture = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+            if emoji:  # kept under another name, because old messages still use it
+                await emoji.edit(name=f"{config.COIN_NAME}_old", reason="Replaced by the new coin")
+            try:
+                config.COIN = str(await self.home.create_custom_emoji(name=config.COIN_NAME, image=picture, reason="Q Coin"))
+            except discord.HTTPException:
+                if emoji:
+                    await emoji.edit(name=config.COIN_NAME, reason="The new coin couldn't be uploaded")
+                raise
+        except discord.HTTPException as e:
+            log.warning("Coin emoji not made: %s", e)
+
+    async def on_guild_available(self, guild: discord.Guild):
+        """At every start, but not before the server's emojis are known."""
+        if self.is_home(guild):
+            self.find_coin()
+            await self.make_coin()
+
+    async def on_guild_emojis_update(self, guild: discord.Guild, before, after):
+        if self.is_home(guild):
+            self.find_coin()
 
     async def on_ready(self):
         log.info("Online as %s in %s", self.user, self.home or "no server. Check GUILD_ID")

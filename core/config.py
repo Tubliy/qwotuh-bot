@@ -38,7 +38,9 @@ COINS_PER_DIAMOND = _int("COINS_PER_DIAMOND", 25)
 GIFT_SHOUT_MIN = _int("GIFT_SHOUT_MIN", 100)  # diamonds before a gift gets its own message
 EULER_API_KEY = os.getenv("EULER_API_KEY", "")  # optional, raises the limit on joining lives
 
-COIN = os.getenv("COIN_EMOJI", "<:qcoin:1367163106282963066>")
+COIN_NAME = "qcoin"  # the server's emoji with this name
+OLD_COIN_ID = 1367163106282963066  # the first picture, replaced by assets/roles/qcoin.png
+COIN = "🪙"  # replaced by that emoji once the bot is connected
 
 VIOLET = 0x7C3AED
 CORAL = 0xFF5A5F
@@ -62,4 +64,5 @@ CHANNELS = {
 }
 MEMBER_ROLE = "Viewers"
 LIVE_PING_ROLE = "Live Pings"
+CLIP_PING_ROLE = "Clip Pings"
 MOD_ROLE = "Moderator"

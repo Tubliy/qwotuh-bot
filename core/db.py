@@ -1,13 +1,21 @@
 """All bot state in one SQLite file, so a restart or redeploy loses nothing."""
 import asyncio
+import gzip
 import json
+import logging
+import os
 import random
+import sqlite3
 import time
+import zlib
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import aiosqlite
 
 from core import config
+
+log = logging.getLogger("db")
 
 # users.coins is earned in Discord. users.gifted comes from TikTok gifts, which cost real
 # money, so it can be spent in the shop but never gambled or handed to someone else.
@@ -58,6 +66,7 @@ CREATE TABLE IF NOT EXISTS cases (
 );
 CREATE INDEX IF NOT EXISTS cases_user ON cases(user_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO settings VALUES ('born', random());  -- tells a new, empty database from the one a backup came from
 CREATE TABLE IF NOT EXISTS reminders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL,
@@ -98,6 +107,60 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE TABLE IF NOT EXISTS tempbans (user_id INTEGER PRIMARY KEY, until REAL NOT NULL);
 """
 LINK_MINUTES = 30
+COPIES = 3  # backups kept next to the database
+# What is true right now. Bringing back an old copy must not repeat a live alert or forget a lockdown.
+CURRENT = {  # table and which rows
+    "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup') "
+                "OR key LIKE 'panel:%' OR key LIKE 'ticket:%'",
+    "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1",
+}
+
+
+def check_copy(file: Path) -> None:
+    """Raises if this isn't a healthy copy of this bot's database."""
+    conn = sqlite3.connect(file)
+    try:
+        if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise sqlite3.DatabaseError("damaged")
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"users", "cases", "settings", "gifts"} <= tables:
+            raise sqlite3.DatabaseError("not this bot's data")
+    finally:
+        conn.close()
+
+
+def prepare_copy(copy: Path, running: Path, before: float) -> None:
+    """Make a copy ready to take over: nothing is drawn or sent twice, and what's true right now stays true."""
+    def born(conn):
+        try:
+            return conn.execute("SELECT value FROM settings WHERE key = 'born'").fetchone()
+        except sqlite3.DatabaseError:
+            return None
+
+    now, then = sqlite3.connect(running if running.exists() else ":memory:"), sqlite3.connect(copy)
+    try:
+        same = born(now) in (None, born(then))  # on a new host the running one is empty, and that must not win
+        then.executescript(SCHEMA)
+        with then:
+            then.execute("UPDATE giveaways SET ended = 1 WHERE ends <= ?", (before,))
+            then.execute("DELETE FROM reminders WHERE due <= ?", (before,))
+        for table, which in CURRENT.items():
+            try:
+                rows = now.execute(f"SELECT * FROM {table} WHERE {which}").fetchall()
+            except sqlite3.DatabaseError as e:
+                log.warning("Can't read %s, so that part comes from the backup: %s", table, e)
+                continue
+            try:
+                with then:
+                    if same:
+                        then.execute(f"DELETE FROM {table} WHERE {which}")
+                    if rows:
+                        then.executemany(f"INSERT OR REPLACE INTO {table} VALUES ({', '.join('?' * len(rows[0]))})", rows)
+            except sqlite3.IntegrityError as e:
+                log.warning("Damaged rows in %s, so that part comes from the backup: %s", table, e)
+    finally:
+        now.close()
+        then.close()
 
 
 class Database:
@@ -105,12 +168,57 @@ class Database:
         self.path = path
         self.conn: aiosqlite.Connection | None = None
         self.lock = asyncio.Lock()  # one writer at a time, so grouped writes commit together
+        self.recovered = ""  # the backup that replaced a damaged file at this start
 
     async def connect(self) -> None:
-        if str(self.path) != ":memory:":
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        file = Path(self.path)
+        if str(file) != ":memory:":
+            file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            # SQLite would quietly start over with an empty file, and everyone would be at zero.
+            if str(file) != ":memory:" and self.copies() and not (file.exists() and file.stat().st_size):
+                raise sqlite3.DatabaseError("missing or empty")
+            await self.open()
+        except sqlite3.OperationalError:
+            raise  # locked or no space: the file itself is fine
+        except sqlite3.DatabaseError as e:
+            await self.close()
+            await self.recover(e)
+
+    async def recover(self, why: Exception) -> None:
+        """Use the newest backup that works. Nothing is moved until one is ready."""
+        file, new = Path(self.path), Path(self.path).with_suffix(".new")
+        try:
+            for copy in reversed(self.copies()):
+                try:
+                    plain = gzip.decompress(copy.read_bytes())
+                except (OSError, EOFError, zlib.error):
+                    continue
+                new.write_bytes(plain)  # a full disk raises here, before anything changed
+                try:
+                    check_copy(new)
+                    break
+                except sqlite3.DatabaseError:
+                    continue
+            else:
+                raise why
+            log.error("The database is damaged (%s), so I'm using the backup %s", why, copy.name)
+            # The last save is about when the bot last ran. What came due later still has to happen.
+            prepare_copy(new, file, file.stat().st_mtime if file.exists() else time.time())
+            if file.exists():
+                os.replace(file, f"{file}.damaged-{int(time.time())}")
+            Path(f"{file}-journal").unlink(missing_ok=True)  # it belongs to the damaged file
+            os.replace(new, file)
+        finally:
+            new.unlink(missing_ok=True)
+        await self.open()
+        self.recovered = copy.name
+
+    async def open(self) -> None:
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
+        if (await self.one("PRAGMA quick_check"))[0] != "ok":
+            raise sqlite3.DatabaseError("failed its check")
         await self.conn.executescript(SCHEMA)
         await self.conn.commit()
 
@@ -118,19 +226,67 @@ class Database:
         if self.conn:
             await self.conn.close()
 
-    async def run(self, sql: str, *args) -> aiosqlite.Cursor:
+    @asynccontextmanager
+    async def writing(self):
+        """Everything inside is saved together, or not at all."""
         async with self.lock:
-            cur = await self.conn.execute(sql, args)
-            await self.conn.commit()
-            return cur
+            try:
+                yield
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()  # or the next write would save this half
+                raise
 
+    async def run(self, sql: str, *args) -> aiosqlite.Cursor:
+        async with self.writing():
+            return await self.conn.execute(sql, args)
+
+    # --- backups ---
+    def copies(self) -> list[Path]:
+        return sorted((Path(self.path).parent / "backups").glob("qwotuh-*.db.gz"))
+
+    async def backup(self) -> Path:
+        """Save a small copy of everything next to the database. Only the newest few are kept."""
+        folder = Path(self.path).parent / "backups"
+        folder.mkdir(parents=True, exist_ok=True)
+        plain, part = folder / "copy.tmp", folder / "copy.gz.tmp"
+        packed = folder / time.strftime("qwotuh-%Y%m%d-%H%M%S.db.gz")
+        plain.unlink(missing_ok=True)
+        try:
+            async with self.lock:
+                await self.conn.execute("VACUUM INTO ?", (str(plain),))
+            await asyncio.to_thread(lambda: part.write_bytes(gzip.compress(plain.read_bytes())))
+            os.replace(part, packed)  # only a finished copy gets the real name
+        finally:
+            plain.unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
+        for old in self.copies()[:-COPIES]:
+            old.unlink(missing_ok=True)
+        return packed
+
+    async def restore(self, packed: bytes) -> None:
+        """Go back to a copy. Raises and changes nothing if it can't be used."""
+        new = Path(self.path).with_suffix(".new")
+        try:
+            new.write_bytes(await asyncio.to_thread(gzip.decompress, packed))
+            await asyncio.to_thread(check_copy, new)
+            async with self.lock:
+                await asyncio.to_thread(prepare_copy, new, Path(self.path), time.time())
+                await self.conn.close()
+                try:
+                    os.replace(new, self.path)
+                finally:
+                    await self.open()
+        finally:
+            new.unlink(missing_ok=True)
+
+    # Both read in one step, because SQLite refuses a backup while a read is half done.
     async def one(self, sql: str, *args) -> aiosqlite.Row | None:
-        async with self.conn.execute(sql, args) as cur:
-            return await cur.fetchone()
+        rows = await self.all(sql, *args)
+        return rows[0] if rows else None
 
     async def all(self, sql: str, *args) -> list[aiosqlite.Row]:
-        async with self.conn.execute(sql, args) as cur:
-            return list(await cur.fetchall())
+        return list(await self.conn.execute_fetchall(sql, args))
 
     # --- settings ---
     async def get(self, key: str, default=None):
@@ -199,7 +355,7 @@ class Database:
 
     async def use_link_code(self, code: str, tiktok_id: str, handle: str) -> int | None:
         """Tie a TikTok account to whoever asked for the code. None if it can't be used."""
-        async with self.lock:
+        async with self.writing():
             row = await self.one("SELECT user_id FROM link_codes WHERE code = ? AND expires > ?", code, time.time())
             taken = await self.one("SELECT user_id FROM links WHERE tiktok_id = ?", tiktok_id)
             if not row or (taken and taken["user_id"] != row["user_id"]):
@@ -209,7 +365,6 @@ class Database:
                 "INSERT INTO links VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
                 "SET tiktok_id = excluded.tiktok_id, handle = excluded.handle", (row["user_id"], tiktok_id, handle),
             )
-            await self.conn.commit()
             return row["user_id"]
 
     async def linked(self, tiktok_id: str) -> int | None:
@@ -226,7 +381,7 @@ class Database:
 
     async def pay_gifts(self, user_id: int, tiktok_id: str) -> int:
         """Pay out every unpaid gift from this account. Returns the diamonds paid for."""
-        async with self.lock:
+        async with self.writing():
             row = await self.one(
                 "SELECT COALESCE(SUM(diamonds), 0) d FROM gifts WHERE tiktok_id = ? AND paid_to IS NULL", tiktok_id
             )
@@ -240,7 +395,6 @@ class Database:
                 "SET gifted = gifted + excluded.gifted, diamonds = diamonds + excluded.diamonds",
                 (user_id, row["d"] * config.COINS_PER_DIAMOND, row["d"]),
             )
-            await self.conn.commit()
             return row["d"]
 
     async def stream_diamonds(self, stream: int) -> int:
@@ -259,12 +413,11 @@ class Database:
         if not file.exists() or await self.get("old_coins_imported"):
             return 0
         balances = json.loads(file.read_text())
-        async with self.lock:  # all or nothing, so an interrupted start can't pay anyone twice
+        async with self.writing():  # all or nothing, so an interrupted start can't pay anyone twice
             await self.conn.executemany(
                 "INSERT INTO users (user_id, coins) VALUES (?, ?) "
                 "ON CONFLICT(user_id) DO UPDATE SET coins = coins + excluded.coins",
                 [(int(user_id), min(int(amount), 2**53)) for user_id, amount in balances.items()],
             )
             await self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('old_coins_imported', 'true')")
-            await self.conn.commit()
         return len(balances)

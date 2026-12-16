@@ -3,7 +3,9 @@
 Kept free of Discord so it can be tested on its own: checkers answer True, False or
 None (could not tell), and step() turns those answers into one action.
 """
+import json
 import logging
+import re
 import time
 
 import aiohttp
@@ -81,6 +83,22 @@ def read_room(room: dict) -> tuple[bool | None, dict]:
         "viewers": int((room.get("liveRoomStats") or {}).get("userCount") or 0),
         "started": int(room.get("startTime") or 0),
     }
+
+
+VIDEO_PAGE = re.compile(r'<script id="__FRONTITY_CONNECT_STATE__"[^>]*>(.*?)</script>', re.S)
+
+
+def read_videos(html: str) -> list[dict]:
+    """TikTok's public embed page -> his latest videos, newest first. Raises if the page changed.
+
+    Pinned videos come first on the page, so the order there means nothing. The top half of a video's id is when it was made.
+    """
+    pages = json.loads(VIDEO_PAGE.search(html)[1])["source"]["data"].values()
+    listed = next(p["videoList"] for p in pages if isinstance(p, dict) and "videoList" in p)
+    videos = [{
+        "id": int(v["id"]), "made": int(v["id"]) >> 32, "title": (v.get("desc") or "").strip(), "cover": v.get("coverUrl") or "",
+    } for v in listed if not v.get("privateItem")]
+    return sorted(videos, key=lambda v: v["id"], reverse=True)
 
 
 class TikTok:

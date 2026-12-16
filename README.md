@@ -4,14 +4,15 @@ The utility bot for qwotuh's Discord server.
 
 | Part | What it does |
 | --- | --- |
-| Stream alerts | Checks TikTok every minute. When qwotuh goes live it pings everyone once, with the stream's real title, cover picture and viewer count from TikTok, then keeps the count fresh and closes the post when the stream ends. Twitch works too. `/live` `/golive` |
+| Stream alerts | Checks TikTok every minute. When qwotuh goes live it pings everyone once, with the stream's real title, cover picture and viewer count from TikTok, then keeps the count fresh and closes the post when the stream ends. Twitch works too. New TikTok videos are posted with a Clip Pings ping. `/live` `/golive` |
 | TikTok gifts | Joins the live and turns gifts into Q Coins for linked members, with supporter roles, hype goals that start double coins, a watch bonus and a recap after each stream. `/link` `/unlink` `/gifters` `/hype` |
 | Server setup | `/setup server` previews the layout, gives you a backup file, then applies it when you press the button. It never deletes a channel. `/setup panels` reposts the rules, role picker and ticket panel |
-| Moderation | `/warn` `/note` `/timeout` `/untimeout` `/kick` `/ban` (for good or for a while) `/unban` `/history` `/delcase` `/clear` `/slowmode` `/lock` `/lockdown` `/role` `/nick`, plus automatic spam, invite and banned word handling. Members can right-click a message > Apps > Report message |
-| Server log | Deleted and edited messages, joins, leaves, role and channel changes, new account warnings and raid alerts |
+| Moderation | `/warn` `/note` `/timeout` `/untimeout` `/kick` `/ban` (for good or for a while) `/unban` `/history` `/delcase` `/clear` `/slowmode` `/lock` `/lockdown` `/role` `/nick` `/blockword`, plus automatic spam, invite, mass ping and banned word handling. An account that posts the same thing in three channels at once is treated as hacked: its posts go and it's timed out for a day. Members can right-click a message > Apps > Report message |
+| Server log | Deleted and edited messages, joins, leaves, staff commands, and who changed a member's roles or created or deleted a channel or role. New account warnings, and raid alerts with a button that pauses invites. Bans, kicks and timeouts done by hand in Discord become cases too |
 | Q Coins and levels | `/coins` `/daily` `/give` `/gamble` `/slots` `/duel` `/leaderboard` `/rank` `/shop` `/buy`, with roles at levels 5, 10, 25 and 50 |
 | Community | Highlights board (four ⭐ on a message), `/suggest`, `/birthday`, `/afk`, saved answers with `/tag`, `/sticky` notes, voice rooms people open themselves, giveaways, polls and reminders |
-| Tools | `/embed` and `/announce` for posts, role picker, private tickets with saved copies, `/userinfo` `/serverinfo` `/avatar` `/help` |
+| Upkeep | Sends the owner a backup every day with a Restore button, and a message when something breaks or TikTok blocks the live check. `/status` lists anything that needs fixing. People who leave and come back keep their prestige, supporter and ping roles |
+| Tools | `/embed` and `/announce` for posts with a picture and a ping, role picker, private tickets with saved copies, `/userinfo` `/serverinfo` `/avatar` `/help` |
 
 Slash commands only. Type `/` in chat to see them.
 
@@ -72,9 +73,11 @@ Any host that runs a Dockerfile or `python main.py` works too. It needs a disk a
 
 ## 4. Set up the server
 
+The coin is the server's emoji named `qcoin`. The bot finds it by name, so to change the picture, delete that emoji and upload another with the same name. If there is none when the bot starts, it uploads its own.
+
 Run `/setup server`, read the preview, then press **Apply this setup**. Channels and roles that are already there keep their history, permissions and colors. They only get the new name, place or icon. Role icons need server boost level 2.
 
-A copy of the old layout is saved in the data folder under `backups` each time. After setup you can take Administrator away, as long as the bot keeps Send Messages, Send Messages in Threads, Create Public Threads, Manage Roles, Manage Channels, Manage Messages, Manage Nicknames, Manage Threads, Move Members, Moderate Members, Kick, Ban and Mention Everyone. Without Mention Everyone the live ping notifies nobody.
+A copy of the old layout is saved in the data folder under `backups` each time. After setup you can take Administrator away, as long as the bot keeps Send Messages, Send Messages in Threads, Create Public Threads, Manage Roles, Manage Channels, Manage Messages, Manage Nicknames, Manage Threads, Manage Server, View Audit Log, Move Members, Moderate Members, Kick, Ban and Mention Everyone. Without Mention Everyone the live ping notifies nobody. `/status` says if one is missing.
 
 To bring back old Q Coin balances, upload the old `qcoins.json` with `fly ssh sftp shell` and `put qcoins.json /data/qcoins.json`, then run `fly apps restart`.
 

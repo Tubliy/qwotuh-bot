@@ -14,6 +14,11 @@ from core import config, lookup
 log = logging.getLogger("mod")
 SPAM_MESSAGES, SPAM_SECONDS = 6, 5
 STRIKES = 3
+MASS_PING = 8  # people mentioned in one message
+COPY_CHANNELS, COPY_SECONDS = 3, 120  # the same post in this many channels within this long is a hacked account
+STAFF_COPY_CHANNELS = 6  # staff do post one notice in a few channels
+GIF = re.compile(r"https?://(?:[\w-]+\.)*(?:tenor|giphy|klipy)\.com/\S+", re.I)  # what Discord's GIF button sends
+LONG_TEXT = 40  # shorter messages without a link or picture are never treated as copies
 POSTING = ("send_messages", "send_messages_in_threads", "create_public_threads")  # what /lockdown turns off
 INVITE = re.compile(r"(?:discord\.gg|discord(?:app)?\.com/invite)/[\w-]+", re.I)
 DURATION = re.compile(r"(\d+)\s*([smhdw])", re.I)
@@ -28,11 +33,22 @@ def parse_duration(text: str) -> int:
     return sum(int(n) * UNITS[u.lower()] for n, u in DURATION.findall(text))
 
 
-def load_words() -> re.Pattern | None:
+def full_text(message: discord.Message) -> str:
+    """What it says, forwarded messages included."""
+    return "\n".join([message.content, *(s.content for s in message.message_snapshots)]).strip()
+
+
+def all_files(message: discord.Message) -> list[discord.Attachment]:
+    return [*message.attachments, *(a for s in message.message_snapshots for a in s.attachments)]
+
+
+def load_words(extra: list[str] = ()) -> re.Pattern | None:
+    """badwords.txt plus the ones added with /blockword."""
     file = config.ROOT / "badwords.txt"
     words = [w.strip() for w in file.read_text(encoding="utf-8").splitlines() if w.strip()] if file.exists() else []
-    # Plurals count. The lookbehind keeps a cat breed off the list.
-    return re.compile(rf"(?<!maine[ -])\b(?:{'|'.join(map(re.escape, words))})(?:s|es)?\b", re.I) if words else None
+    words += extra
+    # Whole words, also ones that start or end with a symbol. Plurals count. "maine" keeps a cat breed off the list.
+    return re.compile(rf"(?<!maine[ -])(?<!\w)(?:{'|'.join(map(re.escape, words))})(?:s|es)?(?!\w)", re.I) if words else None
 
 
 class Moderation(commands.Cog):
@@ -42,12 +58,18 @@ class Moderation(commands.Cog):
         self.bot = bot
         self.words = load_words()
         self.recent: dict[int, deque] = defaultdict(lambda: deque(maxlen=SPAM_MESSAGES))
+        self.posts: dict[int, deque] = defaultdict(lambda: deque(maxlen=10))
+        self.stopping: set[int] = set()  # accounts being dealt with right now
         self.locking = False
         self.report_menu = app_commands.ContextMenu(name="Report message", callback=self.report)
 
     async def cog_load(self):
+        await self.load()
         self.bot.tree.add_command(self.report_menu)
         self.end_bans.start()
+
+    async def load(self) -> None:
+        self.words = load_words(await self.bot.db.get("words", []))
 
     async def cog_unload(self):
         self.bot.tree.remove_command(self.report_menu.name, type=self.report_menu.type)
@@ -57,8 +79,8 @@ class Moderation(commands.Cog):
         case = await self.bot.db.add_case(user.id, mod.id, action, reason)
         if channel := lookup.channel(guild, "modlog"):
             embed = discord.Embed(title=f"Case {case}: {action}", color=config.AMBER, timestamp=discord.utils.utcnow())
-            embed.add_field(name="Member", value=f"{user.mention} (`{user.id}`)")
-            embed.add_field(name="By", value=mod.mention)
+            embed.add_field(name="Member", value=f"<@{user.id}> (`{user.id}`)")
+            embed.add_field(name="By", value=f"<@{mod.id}>")
             embed.add_field(name="Reason", value=reason[:1000], inline=False)
             await channel.send(embed=embed)
         return case
@@ -90,16 +112,65 @@ class Moderation(commands.Cog):
         return message.channel.permissions_for(message.author).manage_messages
 
     async def check_text(self, message: discord.Message) -> bool:
-        """Remove banned words and invites. True if the message was removed."""
-        if self.words and self.words.search(message.content):
+        """Remove banned words, invites and mass pings. True if the message was removed."""
+        text = full_text(message)
+        if self.words and self.words.search(text):
             await message.delete()
             await self.strike(message, "Banned word")
             return True
-        if INVITE.search(message.content):
+        if INVITE.search(text):
             await message.delete()
             await message.channel.send(f"{message.author.mention}, no server invites here.", delete_after=8)
             return True
+        if len(set(message.raw_mentions)) >= MASS_PING:
+            await message.delete()
+            await self.quiet(message.author, 10, "Mass ping")
+            await self.log_action(message.guild, message.author, self.bot.user, "Timeout (10m)", "Mass ping")
+            return True
         return False
+
+    async def quiet(self, member: discord.Member, minutes: int, reason: str) -> bool:
+        """Time someone out and tell them why. False if their role is too high for that."""
+        until = discord.utils.utcnow() + timedelta(minutes=minutes)
+        try:
+            await member.timeout(until, reason=reason)
+        except discord.Forbidden:
+            return False
+        await self.tell(member, f"You can't post in {member.guild.name} until {discord.utils.format_dt(until, 'f')}: {reason}")
+        return True
+
+    def is_copied(self, message: discord.Message, channels: int = COPY_CHANNELS, now: float | None = None) -> bool:
+        """The same link, picture or long text in several channels at once. Hacked accounts post scams that way."""
+        now, text, files = now or time.monotonic(), full_text(message), all_files(message)
+        if not files and (GIF.fullmatch(text) or not text):
+            return False
+        if not (files or message.message_snapshots or "http" in text.lower() or len(text) >= LONG_TEXT):
+            return False
+        post = (text.lower(), tuple(sorted(a.size for a in files)))
+        seen = self.posts[message.author.id]
+        seen.append((now, message.channel.id, post))
+        return len({where for at, where, what in seen if what == post and now - at < COPY_SECONDS}) >= channels
+
+    async def stop_copies(self, message: discord.Message) -> None:
+        member = message.author
+        self.posts.pop(member.id, None)
+        self.stopping.add(member.id)  # the rest of the burst is still coming in
+        try:
+            reason = "Posted the same thing in several channels. The account may be hacked."
+            stopped = await self.quiet(member, 24 * 60, reason)
+            await self.clean_up(message, COPY_SECONDS)
+        finally:
+            self.stopping.discard(member.id)
+        await self.log_action(message.guild, member, self.bot.user, "Timeout (1d)" if stopped else "Posts removed", reason)
+        mods = lookup.role(message.guild, config.MOD_ROLE)
+        if channel := lookup.channel(message.guild, "modlog"):
+            await channel.send(
+                f"{mods.mention if mods else ''} {member.mention} posted the same thing in several channels, "
+                "so I deleted it. "
+                + ("They're timed out for a day. `/untimeout` if it was harmless, `/ban` if it wasn't." if stopped else
+                   "**Their role is too high for me to time them out, so someone has to check that account now.**"),
+                allowed_mentions=discord.AllowedMentions(roles=True, users=False),
+            )
 
     @commands.Cog.listener()
     async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
@@ -116,21 +187,29 @@ class Moderation(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if self.exempt(message):
+        if message.author.id in self.stopping:
             return
         try:
+            # Before the exemption, because a mod's account can be hacked too.
+            if self.bot.is_home(message.guild) and not message.author.bot and isinstance(message.author, discord.Member) \
+                    and message.author.id != message.guild.owner_id:
+                staff = message.author.guild_permissions.manage_messages
+                if self.is_copied(message, STAFF_COPY_CHANNELS if staff else COPY_CHANNELS):
+                    return await self.stop_copies(message)
+            if self.exempt(message):
+                return
             if await self.check_text(message):
                 return
             if self.is_spam(message.author.id):
-                await message.author.timeout(timedelta(minutes=10), reason="Spam")
+                await self.quiet(message.author, 10, "Spam")
                 await self.clean_up(message)
                 await self.log_action(message.guild, message.author, self.bot.user, "Timeout (10m)", "Spam")
         except discord.HTTPException as e:
             log.error("Automod failed in #%s: %s", message.channel, e)
 
-    async def clean_up(self, message: discord.Message) -> None:
+    async def clean_up(self, message: discord.Message, seconds: int = 30) -> None:
         """Remove the whole burst, also when it was spread over several channels."""
-        since = discord.utils.utcnow() - timedelta(seconds=30)
+        since = discord.utils.utcnow() - timedelta(seconds=seconds)
 
         def burst(m: discord.Message) -> bool:
             return m.guild == message.guild and m.author == message.author and m.created_at > since
@@ -160,7 +239,7 @@ class Moderation(commands.Cog):
         )
         if row["n"] >= STRIKES:
             # A word filter can't read context, so a person decides on bans.
-            await member.timeout(timedelta(days=1), reason=f"{STRIKES} strikes")
+            await self.quiet(member, 24 * 60, f"{STRIKES} strikes")
             await self.log_action(
                 message.guild, member, self.bot.user, "Strike limit",
                 f"{STRIKES} strikes in 30 days. Timed out for a day. Use /history to review and /ban if it's deserved.",
@@ -194,6 +273,7 @@ class Moderation(commands.Cog):
             raise commands.BadArgument("Use a duration like 10m, 2h or 1d, up to 28d.")
         await ctx.defer()
         await member.timeout(timedelta(seconds=seconds), reason=f"{ctx.author}: {reason}"[:512])
+        await self.tell(member, f"You're timed out in {ctx.guild.name} for {duration}: {reason}")
         await self.log_action(ctx.guild, member, ctx.author, f"Timeout ({duration})", reason)
         await ctx.send(f"{member.mention} is timed out for {duration}.")
 
@@ -223,8 +303,12 @@ class Moderation(commands.Cog):
     @commands.hybrid_command()
     @commands.has_permissions(ban_members=True)
     @app_commands.default_permissions(ban_members=True)
-    @app_commands.describe(duration="Like 1d or 2w. Leave empty for a permanent ban.")
-    async def ban(self, ctx, user: discord.User, reason: str = "No reason given", duration: str = None):
+    @app_commands.describe(duration="Like 1d or 2w. Leave empty for a permanent ban.", delete="Also delete what they posted")
+    @app_commands.choices(delete=[
+        app_commands.Choice(name="Nothing", value=0), app_commands.Choice(name="Last hour", value=3600),
+        app_commands.Choice(name="Last day", value=86400), app_commands.Choice(name="Last 7 days", value=604800),
+    ])
+    async def ban(self, ctx, user: discord.User, reason: str = "No reason given", duration: str = None, delete: int = 0):
         """Ban someone, for good or for a while, even if they already left."""
         seconds = parse_duration(duration) if duration else 0
         if duration and not 0 < seconds <= 365 * 86400:
@@ -235,7 +319,7 @@ class Moderation(commands.Cog):
         await ctx.defer()
         if member:
             await self.tell(member, f"You were banned from {ctx.guild.name}{f' for {duration}' if duration else ''}: {reason}")
-        await ctx.guild.ban(user, reason=f"{ctx.author}: {reason}"[:512], delete_message_days=0)
+        await ctx.guild.ban(user, reason=f"{ctx.author}: {reason}"[:512], delete_message_seconds=delete)
         if seconds:
             await self.bot.db.run("INSERT OR REPLACE INTO tempbans VALUES (?, ?)", user.id, time.time() + seconds)
         else:
@@ -449,6 +533,28 @@ class Moderation(commands.Cog):
         await (member.remove_roles if had else member.add_roles)(role, reason=str(ctx.author))
         await ctx.send(f"{'Took' if had else 'Gave'} **{role.name}** {'from' if had else 'to'} {member.mention}.", ephemeral=True)
 
+    @commands.hybrid_command()
+    @commands.has_permissions(manage_guild=True)
+    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.describe(word="Leave empty to see the list")
+    async def blockword(self, ctx, *, word: commands.Range[str, 3, 40] = None):
+        """Block a word, or unblock it if it's already blocked."""
+        words = await self.bot.db.get("words", [])
+        if word is None:
+            return await ctx.send(f"Blocked here: ||{', '.join(words)}||" if words else "No words added yet.", ephemeral=True)
+        word = word.strip().lower()
+        if len(word) < 3:
+            raise commands.BadArgument("Use at least 3 letters.")
+        if (always := load_words()) and always.search(word):
+            raise commands.BadArgument("That one is always blocked. It's in the bot's own list, so I can't change it here.")
+        removing = word in words
+        words = [w for w in words if w != word] if removing else [*words, word]
+        if len(words) > 200:
+            raise commands.BadArgument("That's 200 words already. Remove one first.")
+        await self.bot.db.set("words", words)
+        self.words = load_words(words)
+        await ctx.send(f"||{word}|| is {'allowed again' if removing else 'blocked now'}.", ephemeral=True)
+
     async def report(self, interaction: discord.Interaction, message: discord.Message):
         """Right-click a message > Apps > Report message."""
         channel = lookup.channel(interaction.guild, "modlog") if self.bot.is_home(interaction.guild) else None
@@ -459,13 +565,19 @@ class Moderation(commands.Cog):
         if not new.rowcount:
             return await interaction.followup.send("You already reported that one.", ephemeral=True)
         first = (await self.bot.db.one("SELECT COUNT(*) n FROM reports WHERE message_id = ?", message.id))["n"] == 1
-        embed = discord.Embed(title="Reported message", description=message.content[:3500] or "*No text*", color=0xEF4444)
+        embed = discord.Embed(title="Reported message", description=full_text(message)[:3500] or "*No text*", color=0xEF4444)
         embed.add_field(name="Author", value=message.author.mention)
         embed.add_field(name="Reported by", value=interaction.user.mention)
         embed.add_field(name="Where", value=f"[{message.channel.mention}]({message.jump_url})")
         mods = lookup.role(interaction.guild, config.MOD_ROLE)
+        files = []
+        try:  # a copy, in case the author deletes it
+            files = [await a.to_file(spoiler=True) for a in all_files(message)[:3] if a.size < 8_000_000] if first else []
+        except discord.HTTPException as e:
+            log.warning("Reported files not copied: %s", e)
         await channel.send(  # one ping per message, however many people report it
-            mods.mention if mods and first else None, embed=embed, allowed_mentions=discord.AllowedMentions(roles=True),
+            mods.mention if mods and first else None, embed=embed, files=files,
+            allowed_mentions=discord.AllowedMentions(roles=True),
         )
         await interaction.followup.send("Sent to the mods. Thanks.", ephemeral=True)
 

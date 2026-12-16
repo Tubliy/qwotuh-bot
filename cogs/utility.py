@@ -12,6 +12,7 @@ from cogs.moderation import parse_duration
 from core import config, lookup
 
 log = logging.getLogger("utility")
+PINGS = [app_commands.Choice(name=n, value=n) for n in ("Nobody", "Event Pings", "Clip Pings", "Live Pings", "Everyone")]
 
 
 class EmbedForm(discord.ui.Modal, title="Build a post"):
@@ -20,9 +21,9 @@ class EmbedForm(discord.ui.Modal, title="Build a post"):
     color = discord.ui.TextInput(label="Color, like #7C3AED", required=False, max_length=7)
     image = discord.ui.TextInput(label="Image link", required=False, max_length=500, placeholder="https://")
 
-    def __init__(self, channel: discord.TextChannel):
+    def __init__(self, channel: discord.TextChannel, ping: str | None = None, picture: discord.Attachment | None = None):
         super().__init__()
-        self.channel = channel
+        self.channel, self.ping, self.picture = channel, ping, picture
 
     async def on_submit(self, interaction: discord.Interaction):
         # Goes back with any error, so nobody has to type their post again.
@@ -36,13 +37,25 @@ class EmbedForm(discord.ui.Modal, title="Build a post"):
         embed = discord.Embed(title=str(self.heading), description=str(self.body), color=color)
         if str(self.image):
             embed.set_image(url=str(self.image))
+        await interaction.response.defer(ephemeral=True, thinking=True)  # a picture can take a while
         try:
-            sent = await self.channel.send(embed=embed)
+            file = None
+            if self.picture:
+                file = await self.picture.to_file(filename=f"post.{self.picture.filename.rsplit('.', 1)[-1].lower()}")
+                embed.set_image(url=f"attachment://{file.filename}")
+            sent = await self.channel.send(
+                self.ping, embed=embed, file=file, allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+            )
         except discord.HTTPException as e:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 f"Couldn't post it: {e.text or e}\nHere's your text back.", file=draft, ephemeral=True,
             )
-        await interaction.response.send_message(f"Posted: {sent.jump_url}", ephemeral=True)
+        await interaction.followup.send(f"Posted: {sent.jump_url}", ephemeral=True)
+        # The post itself comes from the bot, so this is the only trace of who wrote it.
+        pinged = f" and pinged {self.ping}" if self.ping else ""
+        await interaction.client.get_cog("Logs").write(
+            interaction.guild, "Staff command", f"{interaction.user.mention} posted {sent.jump_url}{pinged}",
+        )
 
 
 class Utility(commands.Cog):
@@ -50,6 +63,7 @@ class Utility(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.sent: set[int] = set()  # reminders that went out but couldn't be removed yet
         self.reminders.start()
 
     async def cog_unload(self):
@@ -163,12 +177,15 @@ class Utility(commands.Cog):
         try:
             for row in await self.bot.db.all("SELECT * FROM reminders WHERE due <= ?", time.time()):
                 try:
-                    await self.remind_now(row)
+                    if row["id"] not in self.sent:
+                        await self.remind_now(row)
                 except discord.HTTPException as e:
                     if e.status >= 500:
                         continue  # Discord is having trouble, so try again next round
                     log.warning("Reminder %s dropped: %s", row["id"], e)
+                self.sent.add(row["id"])
                 await self.bot.db.run("DELETE FROM reminders WHERE id = ?", row["id"])
+                self.sent.discard(row["id"])
         except Exception:
             log.exception("Reminder round failed")
 
@@ -185,27 +202,45 @@ class Utility(commands.Cog):
     async def ready(self):
         await self.bot.wait_until_ready()
 
-    @commands.hybrid_command()
-    @commands.has_permissions(manage_guild=True)
+    @app_commands.command()
+    @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
-    async def announce(self, ctx, title: str, *, message: str):
-        """Post a formatted announcement."""
-        channel = lookup.channel(ctx.guild, "announcements")
+    @app_commands.describe(ping="Who gets notified", picture="A picture from your device")
+    @app_commands.choices(ping=PINGS)
+    async def announce(self, interaction: discord.Interaction, ping: str = "Nobody", picture: discord.Attachment = None):
+        """Write a post for the announcements channel."""
+        channel = lookup.channel(interaction.guild, "announcements")
         if not channel:
-            raise commands.BadArgument("There's no announcements channel.")
-        sent = await channel.send(embed=discord.Embed(
-            title=title[:256], description=message.replace("\\n", "\n")[:4000], color=config.VIOLET
-        ))
-        await ctx.send(f"Posted: {sent.jump_url}", ephemeral=True)
+            return await interaction.response.send_message("There's no announcements channel.", ephemeral=True)
+        await self.open_form(interaction, channel, ping, picture)
 
     @app_commands.command()
     @app_commands.checks.has_permissions(manage_guild=True)
     @app_commands.default_permissions(manage_guild=True)
-    async def embed(self, interaction: discord.Interaction, channel: discord.TextChannel):
-        """Build a post with a title, color and image."""
-        if not channel.permissions_for(interaction.user).send_messages:
+    @app_commands.describe(ping="Who gets notified", picture="A picture from your device")
+    @app_commands.choices(ping=PINGS)
+    async def embed(
+        self, interaction: discord.Interaction, channel: discord.TextChannel, ping: str = "Nobody", picture: discord.Attachment = None,
+    ):
+        """Write a post with a title, color and picture for any channel."""
+        await self.open_form(interaction, channel, ping, picture)
+
+    @staticmethod
+    async def open_form(interaction: discord.Interaction, channel, ping: str, picture: discord.Attachment | None) -> None:
+        mine = channel.permissions_for(interaction.user)
+        if not mine.send_messages or ping != "Nobody" and not mine.mention_everyone:
             raise app_commands.CheckFailure
-        await interaction.response.send_modal(EmbedForm(channel))
+        if picture and (not (picture.content_type or "").startswith("image/") or picture.size > 8_000_000):
+            return await interaction.response.send_message("Use a picture under 8 MB.", ephemeral=True)
+        mention = None
+        if ping == "Everyone":
+            mention = "@everyone"
+        elif ping != "Nobody":
+            role = lookup.role(interaction.guild, ping)
+            if not role:
+                return await interaction.response.send_message(f"There's no {ping} role.", ephemeral=True)
+            mention = role.mention
+        await interaction.response.send_modal(EmbedForm(channel, mention, picture))
 
 
 async def setup(bot):

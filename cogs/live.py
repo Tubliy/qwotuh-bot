@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands, tasks
 
 from core import config, lookup
-from core.live import IDLE, TikTok, Twitch, step
+from core.live import IDLE, TikTok, Twitch, read_videos, step
 
 log = logging.getLogger("live")
 URLS = {
@@ -17,6 +17,9 @@ URLS = {
     "twitch": f"https://www.twitch.tv/{config.TWITCH_USER}",
 }
 REFRESH = 5 * 60  # how often the viewer count on the post is updated
+BLIND_ROUNDS = 30  # failed TikTok checks in a row before the staff hear about it
+NEW_VIDEO = 48 * 3600  # older videos are never announced as new
+VIDEO_FAILS = 36  # failed checks in a row, so six hours, before it counts as broken
 LABELS = {"tiktok": "Watch on TikTok", "twitch": "Watch on Twitch"}
 
 
@@ -36,6 +39,9 @@ class Live(commands.Cog):
         self.edited = 0.0
         self.tiktok = self.twitch = None
         self.lock = asyncio.Lock()  # a poll and /golive at once must not both announce
+        self.unsaved: dict | None = None  # what's true but couldn't be saved. Without it a full disk means a ping a minute
+        self.checked, self.blind = 0.0, 0  # last TikTok check that worked, and failures since
+        self.video_fails = 0
 
     async def cog_load(self):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
@@ -43,9 +49,11 @@ class Live(commands.Cog):
         self.tiktok = TikTok(config.TIKTOK_USER)
         self.checkers = {"tiktok": self.tiktok, "twitch": self.twitch}
         self.poll.start()
+        self.videos.start()
 
     async def cog_unload(self):
         self.poll.cancel()
+        self.videos.cancel()
         await self.http.close()
 
     @tasks.loop(seconds=config.LIVE_POLL_SECONDS)
@@ -55,8 +63,76 @@ class Live(commands.Cog):
             await self.apply(self.last)
         except Exception:  # one bad round must not stop the loop for good
             log.exception("Live check round failed")
+        try:
+            await self.watch_checks(self.last.get("tiktok"))
+        except Exception:
+            log.exception("Staff not told about the TikTok check")
+
+    async def watch_checks(self, tiktok: bool | None) -> None:
+        """A blocked check looks just like him being offline, so say something."""
+        if tiktok is None:
+            self.blind += 1
+            if self.blind == BLIND_ROUNDS:
+                await self.bot.get_cog("Health").warn(
+                    f"⚠️ I haven't been able to check TikTok for {BLIND_ROUNDS * config.LIVE_POLL_SECONDS // 60} minutes. "
+                    "If he goes live, post it with `/golive`. I'll say when it works again."
+                )
+            return
+        if self.blind >= BLIND_ROUNDS:
+            await self.bot.get_cog("Health").warn("✅ TikTok checks work again.")
+        self.checked, self.blind = time.time(), 0
+
+    # --- new videos ---
+    @tasks.loop(minutes=10)
+    async def videos(self):
+        try:
+            async with self.http.get(
+                f"https://www.tiktok.com/embed/@{config.TIKTOK_USER}", headers={"User-Agent": "Mozilla/5.0 (compatible; discord-bot)"}
+            ) as r:
+                r.raise_for_status()
+                found = read_videos(await r.text())
+        except Exception as e:
+            self.video_fails += 1
+            if self.video_fails == VIDEO_FAILS:  # an error, so the owner hears about it
+                log.error("I can't see new TikTok videos any more, so they aren't being posted: %s: %s", type(e).__name__, e)
+            return log.warning("New videos not checked: %s: %s", type(e).__name__, e)
+        self.video_fails = 0
+        try:
+            await self.new_videos(found)
+        except Exception:
+            log.exception("New video not posted")
+
+    async def new_videos(self, found: list[dict]) -> None:
+        """Post each new one once, with a single ping. The first time, it only remembers what's there."""
+        last = await self.bot.db.get("videos")
+        if not found or last is not None and found[0]["id"] <= last:
+            return
+        channel = lookup.channel(self.bot.home, "announcements") if self.bot.home else None
+        if last is not None and not channel:
+            return
+        await self.bot.db.set("videos", found[0]["id"])  # saved first: a missed post is better than one every ten minutes
+        if last is None:
+            return
+        role = lookup.role(self.bot.home, config.CLIP_PING_ROLE)
+        new = [v for v in reversed(found) if v["id"] > last and time.time() - v["made"] <= NEW_VIDEO]
+        for i, video in enumerate(new):
+            await self.post_video(channel, video, f"{role.mention} " if role and i == 0 else "")
+
+    async def post_video(self, channel: discord.TextChannel, video: dict, ping: str) -> None:
+        cover = await self.cover(video["cover"])
+        url = f"https://www.tiktok.com/@{config.TIKTOK_USER}/video/{video['id']}"
+        embed = discord.Embed(title=video["title"][:256] or "New TikTok", url=url, color=config.VIOLET)
+        if cover:
+            embed.set_image(url="attachment://live.jpg")
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(label="Watch on TikTok", url=url))
+        await channel.send(
+            f"{ping}**{config.TIKTOK_USER} posted a new TikTok**", embed=embed,
+            file=cover or discord.utils.MISSING, view=view, allowed_mentions=discord.AllowedMentions(roles=True),
+        )
 
     @poll.before_loop
+    @videos.before_loop
     async def ready(self):
         await self.bot.wait_until_ready()
 
@@ -68,7 +144,7 @@ class Live(commands.Cog):
         guild = self.bot.home
         if not guild:
             return "no_channel"
-        before = {**IDLE, **await self.bot.db.get("live", IDLE)}
+        before = {**IDLE, **(self.unsaved or await self.bot.db.get("live", IDLE))}
         now = time.time()
         room = self.tiktok.stream if self.tiktok and status.get("tiktok") else {}
         action, state = step(before, status, now, manual, min(room.get("started", 0), now))
@@ -104,7 +180,9 @@ class Live(commands.Cog):
         elif action or state["active"] and now - self.edited >= REFRESH:
             self.edited = now
             await self.edit(guild, state)
+        self.unsaved = state
         await self.bot.db.set("live", state)
+        self.unsaved = None
         return action
 
     async def cover(self, url: str) -> discord.File | None:

@@ -1,8 +1,11 @@
 """Runs without Discord, TikTok or Twitch: python -m pytest"""
 import asyncio
 import datetime as dt
+import gzip
 import itertools
 import json
+import logging
+import sqlite3
 import time
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,15 +21,19 @@ from cogs.community import Community
 from cogs.economy import SLOTS, Duel, Economy, level_for, slot_payout, xp_for
 from cogs.fun import rps_result
 from cogs.gifts import Gifts
-from cogs.live import Live
+from cogs.giveaways import Giveaways
+from cogs.health import DAILY_MAX, NEEDED, Health
+from cogs.live import BLIND_ROUNDS, Live
 from cogs.logs import Logs, RAID_JOINS
-from cogs.moderation import Moderation, parse_duration
+from cogs.moderation import COPY_CHANNELS, Moderation, load_words, parse_duration
 from cogs.server import Server, channel_changes, describe, plan, role_order
+from cogs.utility import Utility
 from cogs.voice import Voice
+from cogs.welcome import Welcome
 from core import cards, config, lookup
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
-from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_room, step
+from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_room, read_videos, step
 
 ON, OFF, UNKNOWN = {"tiktok": True}, {"tiktok": False}, {"tiktok": None}
 
@@ -920,6 +927,543 @@ def test_role_icons_fit_discord():
     for file in (config.ROOT / "assets" / "roles").glob("*.png"):
         with cards.Image.open(file) as icon:
             assert icon.size == (128, 128) and icon.mode == "RGBA" and file.stat().st_size < 256_000
+
+
+# --- when saving fails ---
+def named(name, **extra):
+    thing = MagicMock(**extra)
+    thing.name = name
+    return thing
+
+
+def test_full_disk_never_repeats_the_everyone_ping():
+    async def go():
+        db = await memory_db()
+        channel = named("live-now", id=5, send=AsyncMock(return_value=NS(id=9)))
+        channel.get_partial_message.return_value = MagicMock(edit=AsyncMock())
+        guild = MagicMock(text_channels=[channel], roles=[])
+        guild.get_channel.return_value = channel
+        cog = Live(NS(db=db, home=guild))
+        cog.tiktok, cog.twitch, cog.cover = NS(stream={}), NS(stream={}), AsyncMock(return_value=None)
+        await db.conn.execute("PRAGMA query_only = ON")
+        for _ in range(5):
+            with pytest.raises(sqlite3.OperationalError):
+                await cog.apply(ON)
+        assert channel.send.call_count == 1
+        await db.conn.execute("PRAGMA query_only = OFF")
+        await cog.apply(ON)
+        assert channel.send.call_count == 1 and (await db.get("live"))["message"] == 9 and cog.unsaved is None
+        await db.close()
+    asyncio.run(go())
+
+
+def test_full_disk_never_repeats_reminders_or_winners():
+    async def go():
+        db = await memory_db()
+        tools, prizes = Utility.__new__(Utility), Giveaways.__new__(Giveaways)
+        tools.bot = prizes.bot = NS(db=db)
+        tools.sent, tools.remind_now = set(), AsyncMock()
+        prizes.done, prizes.tries, prizes.announce = set(), {}, AsyncMock()
+        prizes.bot.home = NS(unavailable=False, get_member=lambda _: True)
+        await db.run("INSERT INTO reminders (user_id, channel_id, due, text) VALUES (1, 2, 0, 'x')")
+        await db.run("INSERT INTO giveaways VALUES (7, 1, 'x', 1, 0, 0)")
+        await db.run("INSERT INTO giveaways VALUES (8, 1, 'y', 1, 0, 0)")
+        await db.run("INSERT INTO entries (message_id, user_id) VALUES (8, 5)")
+        await db.conn.execute("PRAGMA query_only = ON")
+        for _ in range(8):
+            await Utility.reminders.coro(tools)
+            await Giveaways.check.coro(prizes)
+        assert tools.remind_now.call_count == 1 and prizes.announce.call_count == 1 and prizes.done == {7}
+        await db.conn.execute("PRAGMA query_only = OFF")
+        for _ in range(2):
+            await Utility.reminders.coro(tools)
+            await Giveaways.check.coro(prizes)
+        assert tools.remind_now.call_count == 1 and not tools.sent and not prizes.done
+        assert prizes.announce.call_count == 2 and prizes.announce.call_args.args[1] == [5]  # 8 waited until it could save
+        assert not await db.all("SELECT * FROM reminders") and not await db.all("SELECT * FROM giveaways WHERE ended = 0")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_half_a_save_is_undone():
+    async def go():
+        db = await memory_db()
+        with pytest.raises(sqlite3.Error):
+            async with db.writing():
+                await db.conn.execute("INSERT INTO tags VALUES ('a', 'b')")
+                await db.conn.execute("INSERT INTO nowhere VALUES (1)")
+        await db.set("x", 1)  # the next save must not bring the half along
+        assert not await db.all("SELECT * FROM tags")
+        await db.close()
+    asyncio.run(go())
+
+
+# --- backups ---
+def test_backup_comes_back_without_undoing_the_present(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        await db.earn(1, coins=500)
+        await db.set("live", {"active": False})
+        await db.run("INSERT INTO giveaways VALUES (7, 1, 'x', 1, 5, 0)")
+        copy = (await db.backup()).read_bytes()
+        await db.earn(1, coins=-500)
+        await db.set("live", {"active": True})
+        await db.run("INSERT INTO tempbans VALUES (3, 99)")
+        with pytest.raises((sqlite3.DatabaseError, OSError)):
+            await db.restore(b"not a backup")
+        with pytest.raises(sqlite3.DatabaseError):
+            await db.restore(gzip.compress(b"not a database either" * 100))
+        assert await db.coins(1) == 0  # bad files change nothing
+        await db.restore(copy)
+        assert await db.coins(1) == 500
+        assert await db.get("live") == {"active": True}  # or the stream would be announced again
+        assert (await db.one("SELECT ended FROM giveaways"))["ended"] == 1  # or it would be drawn again
+        assert (await db.one("SELECT until FROM tempbans WHERE user_id = 3"))["until"] == 99
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["backups", "qwotuh.db"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_damaged_database_falls_back_to_the_backup(tmp_path):
+    async def go():
+        file = tmp_path / "qwotuh.db"
+        db = Database(file)
+        await db.connect()
+        await db.earn(1, coins=500)
+        await db.backup()
+        await db.close()
+        file.write_bytes(b"broken" * 5000)
+        db = Database(file)
+        await db.connect()
+        assert await db.coins(1) == 500 and db.recovered
+        await db.close()
+        assert len(list(tmp_path.glob("qwotuh.db.damaged-*"))) == 1  # kept, never deleted
+    asyncio.run(go())
+
+
+def test_bad_backups_never_lead_to_an_empty_start(tmp_path):
+    async def go():
+        file, db = tmp_path / "qwotuh.db", Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        await db.earn(1, coins=500)
+        await db.run("INSERT INTO giveaways VALUES (7, 1, 'x', 1, 5, 0)")  # drawn since the backup
+        await db.run("INSERT INTO giveaways VALUES (8, 1, 'x', 1, ?, 0)", time.time() + 9999)
+        good = await db.backup()
+        await db.close()
+        (good.parent / "qwotuh-99990101-000000.db.gz").write_bytes(good.read_bytes()[:50])  # cut short
+        (good.parent / "qwotuh-99990102-000000.db.gz").write_bytes(b"")
+        for broken in (b"broken" * 5000, b"", None):  # None: stopped halfway through an earlier recovery
+            file.unlink() if broken is None else file.write_bytes(broken)
+            db = Database(file)
+            await db.connect()
+            assert await db.coins(1) == 500 and db.recovered == good.name
+            assert [r["message_id"] for r in await db.all("SELECT message_id FROM giveaways WHERE ended = 0")] == [8]
+            await db.close()
+        good.unlink()
+        file.write_bytes(b"broken" * 5000)
+        for _ in range(2):  # no usable copy: stop, and leave the file for someone to look at
+            with pytest.raises(sqlite3.DatabaseError):
+                await Database(file).connect()
+        assert file.read_bytes() == b"broken" * 5000
+    asyncio.run(go())
+
+
+def test_unfinished_backups_never_push_out_good_ones(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        good = await db.backup()
+        with patch("core.db.gzip.compress", side_effect=OSError("no space")):
+            with pytest.raises(OSError):
+                await db.backup()
+        assert [p.name for p in good.parent.iterdir()] == [good.name]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_restore_works_when_a_safety_copy_cannot_be_made(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        await db.earn(1, coins=500)
+        copy = (await db.backup()).read_bytes()
+        await db.earn(1, coins=-500)
+        cog = Health(NS(db=db, get_cog=lambda _: NS(load=AsyncMock())))
+        with patch.object(db, "backup", side_effect=sqlite3.DatabaseError("damaged")):
+            await cog.restore(copy)
+        assert await db.coins(1) == 500
+        await db.close()
+    asyncio.run(go())
+
+
+def test_backup_moves_everything_to_a_new_host(tmp_path):
+    async def go():
+        old = Database(tmp_path / "old" / "qwotuh.db")
+        await old.connect()
+        await old.earn(1, coins=500)
+        await old.run("INSERT INTO tempbans VALUES (3, 99)")
+        await old.set("lockdown", {"1:2": [None]})
+        await old.set("live", {"active": False})
+        copy = (await old.backup()).read_bytes()
+        await old.close()
+        new = Database(tmp_path / "new" / "qwotuh.db")
+        await new.connect()
+        await new.set("live", {"active": True})  # it already announced a stream
+        await new.restore(copy)
+        assert await new.coins(1) == 500 and await new.get("lockdown") == {"1:2": [None]}
+        assert len(await new.all("SELECT * FROM tempbans")) == 1 and await new.get("live") == {"active": True}
+        await new.close()
+    asyncio.run(go())
+
+
+def test_recovery_remembers_the_stream_it_already_announced(tmp_path):
+    async def go():
+        file, db = tmp_path / "qwotuh.db", Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        await db.set("live", {"active": False})
+        await db.conn.executemany(
+            "INSERT INTO gifts VALUES (?, 1, '1', 'x', 'y', 1, 1, NULL, 0)", [(f"{i}" * 50,) for i in range(2000)])
+        await db.conn.commit()
+        await db.backup()
+        await db.set("live", {"active": True})
+        page = (await db.one("SELECT rootpage FROM sqlite_master WHERE name = 'gifts'"))[0]
+        size = (await db.one("PRAGMA page_size"))[0]
+        await db.close()
+        with file.open("r+b") as f:  # one bad page in another table
+            f.seek((page - 1) * size)
+            f.write(b"\0" * size)
+        db = Database(file)
+        await db.connect()
+        assert db.recovered and await db.get("live") == {"active": True}
+        await db.close()
+    asyncio.run(go())
+
+
+def test_backup_works_while_others_read(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        for i in range(50):
+            await db.run("INSERT INTO tags VALUES (?, 'x')", str(i))
+        for _ in range(15):
+            await asyncio.gather(*(db.all("SELECT * FROM tags") for _ in range(10)), db.backup(), *(db.one("SELECT * FROM tags") for _ in range(10)))
+        await db.close()
+    asyncio.run(go())
+
+
+def test_daily_backup_goes_to_the_owner_once(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        owner = MagicMock(send=AsyncMock())
+        cog = Health(NS(db=db, home=None, get_user=lambda _: owner))
+        await cog.daily()
+        await cog.daily()
+        assert owner.send.call_count == 1 and owner.send.call_args.kwargs["file"].filename.endswith(".db.gz")
+        await db.close()
+    asyncio.run(go())
+
+
+# --- looking after itself ---
+def test_errors_reach_the_owner_once_without_secrets(monkeypatch):
+    async def go():
+        monkeypatch.setattr(config, "TOKEN", "s3cret")
+        owner = MagicMock(send=AsyncMock())
+        cog = Health(NS(get_user=lambda _: owner))
+        logger = logging.getLogger("test-errors")
+        logger.propagate = False
+        logger.addHandler(cog.errors)
+        try:
+            for i in range(3):
+                logger.error("Broke %s with s3cret", i)
+            logger.error("Attempting a reconnect in 5s")
+            await cog.send_errors()
+            logger.error("Broke %s with s3cret", 4)
+            await cog.send_errors()
+            assert owner.send.call_count == 1 and "s3cret" not in owner.send.call_args.args[0]
+            assert "reconnect" not in owner.send.call_args.args[0]
+            for i in range(20):
+                logger.error(f"Different problem {i}")
+                await cog.send_errors()
+            assert owner.send.call_count == DAILY_MAX
+        finally:
+            logger.removeHandler(cog.errors)
+    asyncio.run(go())
+
+
+def test_failed_backup_is_reported_and_a_dropped_connection_is_not_fatal():
+    async def go():
+        owner = MagicMock(send=AsyncMock(side_effect=aiohttp.ClientOSError(104, "reset")))
+        cog = Health(NS(get_user=lambda _: owner))
+        assert await cog.tell_owner("hi") is False
+        cog.send_errors = cog.restart_loops = cog.save_time = AsyncMock(__name__="fine")
+        cog.daily = AsyncMock(side_effect=OSError("no space"), __name__="daily")
+        logging.getLogger("bot").addHandler(cog.errors)
+        try:
+            await Health.look_after.coro(cog)
+        finally:
+            logging.getLogger("bot").removeHandler(cog.errors)
+        assert "daily" in "".join(cog.errors.waiting.values())
+    asyncio.run(go())
+
+
+def test_staff_hear_once_when_tiktok_blocks_the_check():
+    async def go():
+        health = NS(warn=AsyncMock())
+        cog = Live(NS(get_cog=lambda _: health))
+        for _ in range(BLIND_ROUNDS * 2):
+            await cog.watch_checks(None)
+        assert health.warn.call_count == 1
+        await cog.watch_checks(False)
+        await cog.watch_checks(True)
+        assert health.warn.call_count == 2 and cog.checked
+    asyncio.run(go())
+
+
+def test_status_names_what_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    rights = dict.fromkeys(NEEDED, True) | {"ban_members": False}
+    channels = [named(n) for n in config.CHANNELS.values() if n != "mod-log"]
+    roles = [named(r.name) for r in ROLES if r.name != "Supporter"]
+    for role in roles:
+        role.is_assignable.return_value = role.name != "Level 50"
+    found = " ".join(Health.problems(MagicMock(me=NS(guild_permissions=NS(**rights)), text_channels=channels, roles=roles)))
+    assert all(x in found for x in ("ban members", "mod-log", "Supporter", "Level 50")) and "general" not in found
+    assert all(hasattr(discord.Permissions, p) for p in NEEDED)
+
+
+def test_coin_emoji_is_found_by_name(monkeypatch):
+    monkeypatch.setattr(config, "COIN", "?")
+    coin = MagicMock(__str__=lambda _: "<:qcoin:5>")
+    coin.name = "qcoin"
+    bot = NS(home=MagicMock(emojis=[named("qcoin_old"), coin]))
+    qwotuhbot.QwotuhBot.find_coin(bot)
+    assert config.COIN == "<:qcoin:5>"
+    bot.home.emojis = []
+    qwotuhbot.QwotuhBot.find_coin(bot)
+    assert config.COIN == "🪙"
+
+
+def test_old_coin_is_swapped_once(monkeypatch):
+    async def go():
+        monkeypatch.setattr(config, "COIN", "?")
+        old = named("qcoin", id=config.OLD_COIN_ID, edit=AsyncMock())
+        new = named("qcoin", id=5)
+        home = MagicMock(emojis=[old], create_custom_emoji=AsyncMock(return_value=new))
+        await qwotuhbot.QwotuhBot.make_coin(NS(home=home))
+        assert old.edit.call_args.kwargs["name"] == "qcoin_old" and config.COIN == str(new)
+        home.emojis = [new]
+        await qwotuhbot.QwotuhBot.make_coin(NS(home=home))
+        assert home.create_custom_emoji.call_count == 1
+        home.emojis = [old]
+        home.create_custom_emoji.side_effect = discord.HTTPException(MagicMock(status=400), "no free slots")
+        await qwotuhbot.QwotuhBot.make_coin(NS(home=home))
+        assert old.edit.call_args.kwargs["name"] == "qcoin"  # back to how it was
+    asyncio.run(go())
+
+
+# --- new videos ---
+def video_page(*ids, private=()):
+    listed = [{"id": str(i), "desc": f"Video {i}", "coverUrl": "x", "privateItem": i in private} for i in ids]
+    data = {"source": {"data": {"/embed/@qwotuh": {"videoList": listed}}}}
+    return f'<script id="__FRONTITY_CONNECT_STATE__" type="application/json">{json.dumps(data)}</script>'
+
+
+def test_new_video_is_posted_once():
+    async def go():
+        db, now = await memory_db(), int(time.time())
+        old, new, newer = (now - 9000 << 32), (now - 600 << 32), (now - 60 << 32)
+        channel = named("announcements", send=AsyncMock())
+        clips = named("Clip Pings", mention="<@&3>")
+        cog = Live(NS(db=db, home=MagicMock(text_channels=[channel], roles=[clips])))
+        cog.cover = AsyncMock(return_value=None)
+        pinned = now - 10**7 << 32
+        await cog.new_videos(read_videos(video_page(pinned, old)))  # the first look only remembers
+        channel.send.assert_not_called()
+        for _ in range(2):
+            await cog.new_videos(read_videos(video_page(pinned, newer, new, old, private={newer})))
+        assert channel.send.call_count == 1
+        sent = channel.send.call_args
+        assert "<@&3>" in sent.args[0] and str(new) in sent.kwargs["embed"].url
+        await cog.new_videos(read_videos(video_page(pinned, old)))  # he deleted it
+        assert channel.send.call_count == 1
+        await cog.new_videos(read_videos(video_page(pinned, newer + 5, newer, new, old)))  # two at once
+        texts = [c.args[0] for c in channel.send.call_args_list[1:]]
+        assert len(texts) == 2 and "<@&3>" in texts[0] and "<@&3>" not in texts[1]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_changed_video_page_is_an_error_not_an_empty_list():
+    for html in ("<html></html>", '<script id="__FRONTITY_CONNECT_STATE__">{"source": {"data": {}}}</script>'):
+        with pytest.raises(Exception):
+            read_videos(html)
+
+
+# --- hacked accounts and moderation ---
+def post(text="", channel=1, files=(), forwards=()):
+    return NS(
+        content=text, attachments=[NS(size=s) for s in files], 
+        message_snapshots=[NS(content=f if isinstance(f, str) else "", attachments=[] if isinstance(f, str) else [NS(size=f)])
+                           for f in forwards],
+        author=NS(id=1), channel=NS(id=channel),
+    )
+
+
+def test_same_post_in_many_channels_is_a_hacked_account():
+    def caught(*posts, gap=5):
+        cog = Moderation(None)
+        return [cog.is_copied(p, now=100 + i * gap) for i, p in enumerate(posts)][-1]
+    every = range(COPY_CHANNELS)
+    assert caught(*(post("free nitro http://x.y", c) for c in every))
+    assert caught(*(post(files=(123, 456), channel=c) for c in every))
+    assert caught(*(post(forwards=["scam"], channel=c) for c in every))
+    assert caught(*(post(forwards=[555], channel=c) for c in every))  # the same forwarded picture
+    assert not caught(*(post(forwards=[555 + c], channel=c) for c in every))  # three different memes
+    assert not caught(*(post("https://tenor.com/view/good-morning-sunshine-gif-12345", c) for c in every))
+    assert caught(*(post("https://tenor.com/view/x", c, files=[123]) for c in every))  # a GIF link can't hide a picture
+    assert not caught(*(post("gg", c) for c in every))  # short chat
+    assert not caught(*(post("http://x.y", 1) for _ in every))  # one channel
+    assert not caught(*(post(f"http://x.y/{c}", c) for c in every))  # different links
+    assert not caught(*(post("http://x.y", c) for c in every), gap=100)  # spread out
+
+
+def test_hacked_accounts_are_stopped_once_also_staff():
+    async def go(staff, channels, burst):
+        cog = Moderation(MagicMock())
+        cog.bot.is_home = lambda g: True
+        cog.log_action, cog.tell, cog.check_text = AsyncMock(), AsyncMock(), AsyncMock(return_value=False)
+        cog.exempt = lambda m: staff
+
+        async def slow(*a, **k):
+            await asyncio.sleep(0.01)
+        cog.clean_up = AsyncMock(side_effect=slow)
+        guild = MagicMock(text_channels=[], roles=[], owner_id=0)
+        member = MagicMock(spec=discord.Member, id=1, bot=False, guild=guild, guild_permissions=NS(manage_messages=staff))
+        member.timeout = AsyncMock(side_effect=slow)
+
+        def message(c):
+            m = post("free nitro http://x.y", c)
+            m.author, m.guild = member, guild
+            return m
+        await asyncio.gather(*(cog.on_message(message(c)) for c in range(channels)))
+        assert member.timeout.call_count == cog.clean_up.call_count == cog.log_action.call_count == burst
+    asyncio.run(go(False, 10, 1))  # ten channels at once is still one case
+    asyncio.run(go(True, 4, 0))  # a mod posting one notice around
+    asyncio.run(go(True, 8, 1))
+
+
+def test_hacked_mod_is_reported_when_a_timeout_is_refused():
+    async def go():
+        channel = named("mod-log", send=AsyncMock())
+        guild = MagicMock(text_channels=[channel], roles=[])
+        cog = Moderation(MagicMock())
+        cog.clean_up, cog.log_action, cog.tell = AsyncMock(), AsyncMock(), AsyncMock()
+        refused = discord.Forbidden(MagicMock(status=403), "no")
+        member = MagicMock(id=1, timeout=AsyncMock(side_effect=refused))
+        await cog.stop_copies(MagicMock(author=member, guild=guild))
+        cog.clean_up.assert_called_once()
+        assert "role is too high" in channel.send.call_args.args[0] and cog.log_action.call_args.args[3] == "Posts removed"
+    asyncio.run(go())
+
+
+def test_added_words_are_blocked():
+    assert load_words(["banana"]).search("a BANANA here") and not load_words().search("a banana here")
+    words = load_words(["b@d!", "$$x"])
+    assert words.search("so b@d!") and words.search("a $$x here") and not words.search("xb@d!")
+
+
+def test_built_in_words_cannot_be_changed_by_command():
+    async def go():
+        db = await memory_db()
+        cog = Moderation(NS(db=db))
+        ctx = NS(send=AsyncMock())
+        word = next(w.strip() for w in (config.ROOT / "badwords.txt").read_text(encoding="utf-8").splitlines() if len(w.strip()) > 2)
+        with pytest.raises(discord.ext.commands.BadArgument):
+            await cog.blockword.callback(cog, ctx, word=word)
+        await cog.blockword.callback(cog, ctx, word="Banana")
+        assert await db.get("words") == ["banana"] and cog.words.search("a banana")
+        await cog.blockword.callback(cog, ctx, word="banana")
+        assert await db.get("words") == [] and not cog.words.search("a banana")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_moderation_by_hand_becomes_a_case():
+    async def go():
+        mod, does = NS(log_action=AsyncMock()), discord.AuditLogAction
+        cog = Logs(NS(user=NS(id=99), is_home=lambda g: True, get_cog=lambda _: mod))
+        cog.write = AsyncMock()
+
+        def entry(action, by=5, **after):
+            return NS(
+                guild=1, user_id=by, action=action, target=NS(id=7), reason=None,
+                after=NS(**after), before=NS(name="general"),
+            )
+        await cog.on_audit_log_entry_create(entry(does.ban, by=99))  # the bot's own /ban is logged already
+        mod.log_action.assert_not_called()
+        await cog.on_audit_log_entry_create(entry(does.ban))
+        await cog.on_audit_log_entry_create(entry(does.member_update, timed_out_until=discord.utils.utcnow()))
+        await cog.on_audit_log_entry_create(entry(does.member_update, nick="x"))
+        assert [c.args[3].split(" (")[0] for c in mod.log_action.call_args_list] == ["Ban", "Timeout"]
+        role = entry(does.member_role_update, roles=[NS(id=3)])
+        await cog.on_audit_log_entry_create(role)
+        assert "by <@5>" in cog.write.call_args.args[2] and "Added: <@&3>" in cog.write.call_args.args[2]
+        cog.write.reset_mock()
+        await cog.on_audit_log_entry_create(entry(does.channel_delete))
+        await cog.on_audit_log_entry_create(entry(does.role_update, permissions=discord.Permissions(administrator=True)))
+        assert [c.args[1] for c in cog.write.call_args_list] == ["Channel deleted", "⚠️ Role became Administrator"]
+    asyncio.run(go())
+
+
+def test_returning_member_keeps_bought_roles_but_never_staff_ones():
+    async def go():
+        db = await memory_db()
+        roles = [named(n) for n in ("Viewers", "Prestige 1", "Moderator", "Clip Pings")]
+        tiers = NS(give_tiers=AsyncMock())
+        cog = Welcome.__new__(Welcome)
+        cog.bot = NS(db=db, is_home=lambda g: True, get_cog=lambda _: tiers)
+        guild = MagicMock(roles=roles)
+        member = MagicMock(id=1, bot=False, guild=guild, roles=roles, add_roles=AsyncMock())
+        await cog.on_member_remove(member)
+        member.roles = []
+        await cog.give_roles(member)
+        assert {r.name for r in member.add_roles.call_args.args} == {"Viewers", "Prestige 1", "Clip Pings"}
+        await db.set("roles:1", ["Moderator"])  # even if it ever got saved
+        await cog.give_roles(member)
+        assert [r.name for r in member.add_roles.call_args.args] == ["Viewers"]
+        tiers.give_tiers.assert_called_with(1, quiet=True)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_editing_a_message_never_changes_its_highlight():
+    async def go():
+        db = await memory_db()
+        shown = MagicMock(content="⭐ **4** in <#2> by **x1** ([go to message](<u>))\nlook\nhttps://good.com", edit=AsyncMock())
+        board = named("highlights", fetch_message=AsyncMock(return_value=shown))
+        message = MagicMock(id=3, content="https://scam.com", reactions=[NS(emoji="⭐", count=5)], attachments=[])
+        chat = MagicMock(fetch_message=AsyncMock(return_value=message))
+        guild = MagicMock(id=1, text_channels=[board])
+        guild.get_channel_or_thread.return_value = chat
+        await db.run("INSERT INTO stars VALUES (3, 30)")
+        await Community(NS(home=guild, db=db)).star(NS(emoji="⭐", guild_id=1, channel_id=2, message_id=3))
+        assert shown.edit.call_args.kwargs["content"] == shown.content.replace("**4**", "**5**")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_highlights_show_a_player_for_videos_and_links():
+    def clip(text="", *kinds, spoiler=False):
+        files = [NS(content_type=k, url=f"https://cdn/{k}", is_spoiler=lambda: spoiler) for k in kinds]
+        return NS(content=text, attachments=files, message_snapshots=[])
+    assert Community.playable(clip("", "video/mp4")) == "https://cdn/video/mp4"
+    assert Community.playable(clip("lol https://tiktok.com/@qwotuh/video/1 look")) == "https://tiktok.com/@qwotuh/video/1"
+    forward = NS(content="", attachments=[], message_snapshots=[clip("wow", "video/mp4")])
+    assert Community.playable(forward) == "https://cdn/video/mp4"
+    for hidden in (clip("", "video/mp4", spoiler=True), clip("||https://x.y||"), clip("https://x.y", "image/png"), clip("gg")):
+        assert Community.playable(hidden) is None
 
 
 # --- the whole bot ---

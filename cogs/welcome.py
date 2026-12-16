@@ -5,10 +5,17 @@ import logging
 import discord
 from discord.ext import commands, tasks
 
+from cogs.roles import PICKS
 from core import cards, config, lookup
 
 log = logging.getLogger("welcome")
 COUNTER_ID = config._int("COUNTER_CHANNEL_ID", 1305085207917105172)
+# Bought or picked by the member, so they come back with them. Never staff roles.
+KEPT = {lookup.plain(name) for name in (*(f"Prestige {n}" for n in range(1, 10)), "Master Prestige", *(p[0] for p in PICKS))}
+
+
+def kept_roles(member: discord.Member) -> list[str]:
+    return [r.name for r in member.roles if lookup.plain(r.name) in KEPT]
 
 
 class Welcome(commands.Cog):
@@ -16,6 +23,7 @@ class Welcome(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self.caught_up = False
         self.counter.start()
 
     async def cog_unload(self):
@@ -26,11 +34,7 @@ class Welcome(commands.Cog):
         if member.bot or not self.bot.is_home(member.guild):
             return
         guild = member.guild
-        if role := lookup.role(guild, config.MEMBER_ROLE):
-            try:
-                await member.add_roles(role, reason="New member")
-            except discord.Forbidden:
-                log.error("Can't give %s: move my role above it", role.name)
+        await self.give_roles(member)
         channel = lookup.channel(guild, "welcome")
         if not channel:
             return
@@ -54,6 +58,36 @@ class Welcome(commands.Cog):
             log.exception("Welcome picture failed")
             embed.set_footer(text=f"Member #{guild.member_count:,}")
         await channel.send(member.mention, embed=embed, file=file)
+
+    async def give_roles(self, member: discord.Member) -> None:
+        """Viewers for everyone, plus what someone had before they left."""
+        names = [config.MEMBER_ROLE, *(n for n in await self.bot.db.get(f"roles:{member.id}", []) if lookup.plain(n) in KEPT)]
+        roles = [r for r in (lookup.role(member.guild, n) for n in names) if r and r not in member.roles]
+        if high := [r.name for r in roles if not r.is_assignable()]:
+            log.error("Can't give %s: move my role above it", ", ".join(high))
+        if roles := [r for r in roles if r.is_assignable()]:
+            try:
+                await member.add_roles(*roles, reason="Joined")
+            except discord.HTTPException as e:
+                log.warning("Roles not given to %s: %s", member, e)
+        await self.bot.get_cog("Gifts").give_tiers(member.id, quiet=True)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        if not member.bot and self.bot.is_home(member.guild):
+            await self.bot.db.set(f"roles:{member.id}", kept_roles(member))
+
+    @commands.Cog.listener()
+    async def on_guild_available(self, guild: discord.Guild):
+        """People who joined while the bot was off still get their roles, just no late greeting."""
+        since = self.bot.last_seen
+        if self.caught_up or not since or not self.bot.is_home(guild):
+            return
+        self.caught_up = True
+        viewers = lookup.role(guild, config.MEMBER_ROLE)
+        missed = [m for m in guild.members if not m.bot and m.joined_at and m.joined_at.timestamp() > since and viewers not in m.roles]
+        for member in missed[:100]:
+            await self.give_roles(member)
 
     @tasks.loop(minutes=10)  # Discord allows two renames per channel every ten minutes
     async def counter(self):

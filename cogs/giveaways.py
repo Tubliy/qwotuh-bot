@@ -1,6 +1,7 @@
 """Giveaways with one entry button. They finish on time even if the bot restarted."""
 import logging
 import random
+import sqlite3
 import time
 
 import discord
@@ -36,6 +37,7 @@ class Giveaways(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.tries: dict[int, int] = {}
+        self.done: set[int] = set()  # announced, but not saved as ended yet
 
     async def cog_load(self):
         self.bot.add_view(Enter())
@@ -102,6 +104,9 @@ class Giveaways(commands.Cog):
             return log.exception("Couldn't read giveaways")
         for row in due:
             mid = row["message_id"]
+            if mid in self.done:
+                await self.finish(mid)
+                continue
             try:
                 # Winners are saved before they're announced, so a retry names the same people.
                 kept = await self.bot.db.all("SELECT user_id FROM entries WHERE message_id = ? AND won = 1", mid)
@@ -109,12 +114,23 @@ class Giveaways(commands.Cog):
                 await self.announce(row, picked)
             except (discord.NotFound, discord.Forbidden) as e:
                 log.error("Giveaway %s can't be announced: %s", mid, e)
+            except sqlite3.Error:  # nothing was announced yet, so wait until saving works
+                log.exception("Giveaway %s not drawn yet", mid)
+                continue
             except Exception:
                 log.exception("Giveaway %s failed", mid)
                 self.tries[mid] = self.tries.get(mid, 0) + 1
                 if self.tries[mid] < MAX_TRIES:
                     continue
-            await self.bot.db.run("UPDATE giveaways SET ended = 1 WHERE message_id = ?", mid)
+            await self.finish(mid)
+
+    async def finish(self, message_id: int) -> None:
+        self.done.add(message_id)
+        try:
+            await self.bot.db.run("UPDATE giveaways SET ended = 1 WHERE message_id = ?", message_id)
+            self.done.discard(message_id)
+        except Exception:
+            log.exception("Giveaway %s not saved as ended", message_id)
 
     @check.before_loop
     async def ready(self):

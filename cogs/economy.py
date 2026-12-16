@@ -7,6 +7,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
+from cogs.welcome import kept_roles
 from core import cards, config, lookup
 
 EARN_EVERY = 60
@@ -247,6 +248,8 @@ class Economy(commands.Cog):
         except discord.HTTPException:
             await self.bot.db.earn(ctx.author.id, gifted=price)  # refund, as shop-only coins
             raise
+        # Saved now too, so it isn't lost if they leave while the bot is off.
+        await self.bot.db.set(f"roles:{ctx.author.id}", sorted({*kept_roles(ctx.author), role.name}))
         await ctx.send(f"{ctx.author.mention} is now **{role.name}** 🎖️")
 
     @commands.hybrid_command()

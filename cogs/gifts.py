@@ -94,6 +94,10 @@ class Gifts(commands.Cog):
             self.fails += 1
             log.warning("Couldn't join the TikTok live (%s: %s)", type(e).__name__, e)
             await self.discard(client)
+            if self.fails == 3:
+                await self.bot.get_cog("Health").warn(
+                    "⚠️ I can't join the TikTok live, so gifts aren't being counted right now. I'll keep trying."
+                )
             return
         self.client, self.fails = client, 0
         log.info("Joined the TikTok live")
@@ -171,7 +175,7 @@ class Gifts(commands.Cog):
             await self.give_tiers(user_id)
         return diamonds
 
-    async def give_tiers(self, user_id: int) -> None:
+    async def give_tiers(self, user_id: int, quiet: bool = False) -> None:
         guild = self.bot.home
         member = guild.get_member(user_id) if guild else None
         if not member:
@@ -183,7 +187,8 @@ class Gifts(commands.Cog):
             return
         try:
             await member.add_roles(*new, reason="TikTok gifts")
-            await self.say(f"💜 {member.mention} is now a **{new[-1].name}**")
+            if not quiet:
+                await self.say(f"💜 {member.mention} is now a **{new[-1].name}**")
         except discord.HTTPException as e:
             log.warning("Supporter role not given: %s", e)
 

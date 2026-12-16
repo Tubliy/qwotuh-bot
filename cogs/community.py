@@ -2,17 +2,21 @@
 import asyncio
 import datetime as dt
 import logging
+import re
 import time
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.moderation import all_files, full_text
 from core import config, lookup
 
 log = logging.getLogger("community")
 STAR = "⭐"
 STARS_NEEDED = 4
+LINK = re.compile(r"https?://[^\s<>|]+")
+EMOJI = re.compile(r"<a?:[\w\\]+:\d+>")  # a custom emoji, after its underscores were escaped
 STICKY_GAP = 15  # seconds between reposts, so a busy chat doesn't hit rate limits
 BIRTHDAY_COINS = 5000
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
@@ -29,9 +33,12 @@ class Community(commands.Cog):
         self.sticky_wait: set[int] = set()
 
     async def cog_load(self):
+        await self.load()
+        self.birthdays.start()
+
+    async def load(self) -> None:
         self.away = {r["user_id"]: r["reason"] for r in await self.bot.db.all("SELECT * FROM away")}
         self.stickies = {r["channel_id"]: r["text"] for r in await self.bot.db.all("SELECT * FROM stickies")}
-        self.birthdays.start()
 
     async def cog_unload(self):
         self.birthdays.cancel()
@@ -63,11 +70,20 @@ class Community(commands.Cog):
                 message = await channel.fetch_message(payload.message_id)
                 count = next((r.count for r in message.reactions if str(r.emoji) == STAR), 0)
                 row = await self.bot.db.one("SELECT post_id FROM stars WHERE message_id = ?", message.id)
-                text = f"{STAR} **{count}** in {channel.mention}"
-                if row:
-                    await board.get_partial_message(row["post_id"]).edit(content=text)
+                if row:  # only the number, or someone could swap their link after it got here
+                    post = await board.fetch_message(row["post_id"])
+                    await post.edit(content=re.sub(r"\*\*\d+\*\*", f"**{count}**", post.content, count=1))
                 elif count >= STARS_NEEDED:
-                    post = await board.send(text, embed=self.highlight(message))
+                    text, video = f"{STAR} **{count}** in {channel.mention}", self.playable(message)
+                    if video:  # Discord only shows a player for a plain link, never inside an embed
+                        name = discord.utils.escape_markdown(message.author.display_name)
+                        said = discord.utils.escape_markdown(LINK.sub("", full_text(message)).strip())
+                        said = EMOJI.sub(lambda m: m[0].replace("\\", ""), said)[:700]
+                        text += f" by **{name}** ([go to message](<{message.jump_url}>))\n{said}\n{video}"
+                    post = await board.send(
+                        text, embed=None if video else self.highlight(message),
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
                     await self.bot.db.run("INSERT INTO stars VALUES (?, ?)", message.id, post.id)
         except discord.HTTPException as e:
             log.warning("Highlight not updated: %s", e)
@@ -98,12 +114,25 @@ class Community(commands.Cog):
                 await self.bot.db.run("DELETE FROM stars WHERE message_id = ?", mid)
 
     @staticmethod
+    def playable(message: discord.Message) -> str | None:
+        """The video or link to show, unless there's a picture or it was hidden as a spoiler."""
+        text, files = full_text(message), all_files(message)
+        kinds = [(a.content_type or "").split("/")[0] for a in files]
+        if "image" in kinds or "||" in text or any(a.is_spoiler() for a in files):
+            return None
+        if "video" in kinds:
+            return files[kinds.index("video")].url
+        link = LINK.search(text)
+        return link[0] if link and len(link[0]) < 900 else None  # a post fits 2,000 characters
+
+    @staticmethod
     def highlight(message: discord.Message) -> discord.Embed:
-        embed = discord.Embed(description=message.content[:4000], color=config.AMBER, timestamp=message.created_at)
+        files = all_files(message)
+        embed = discord.Embed(description=full_text(message)[:4000], color=config.AMBER, timestamp=message.created_at)
         embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
         embed.add_field(name="", value=f"[Go to message]({message.jump_url})")
-        image = next((a.url for a in message.attachments if (a.content_type or "").startswith("image/")), None)
-        if image and not any(a.is_spoiler() for a in message.attachments):
+        image = next((a.url for a in files if (a.content_type or "").startswith("image/")), None)
+        if image and not any(a.is_spoiler() for a in files):
             embed.set_image(url=image)
         return embed
 
