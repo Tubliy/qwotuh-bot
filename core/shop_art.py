@@ -8,7 +8,8 @@ from PIL import Image, ImageChops, ImageDraw
 from core import config
 from core.cards import WHITE, fit, png
 
-W, H, HEAD, EDGE, GAP = 1200, 1000, 350, 30, 22
+W, H, HEAD, EDGE, GAP = 1200, 1080, 350, 30, 22
+NAME, NOTE = 46, 32  # a phone shows the page at about a quarter of its size, so nothing smaller than this
 ART = config.ROOT / "assets"
 INK, GOLD = (16, 6, 40), (255, 205, 40)
 
@@ -69,16 +70,16 @@ def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> io.Byte
         out.paste(INK, (x, y + 7), mask)
         out.paste(glow if card["on"] else (90, 84, 110), (x, y), mask)
         out.paste(face if card["on"] else face.convert("L").convert("RGB"), (x + 5, y + 5), inner)
-        size, middle = (140 if small else 132), x + wide // 2
+        size, middle = (168 if small else 150), x + wide // 2
         art = icon(card["picture"], size)
-        out.paste(art, (middle - size // 2, y + (20 if small else 14)), art if card["on"] else ImageChops.multiply(
+        out.paste(art, (middle - size // 2, y + (18 if small else 12)), art if card["on"] else ImageChops.multiply(
             art.getchannel("A"), Image.new("L", art.size, 110)))
         draw = ImageDraw.Draw(out)
         if small:
-            text(draw, middle, y + 188, card["name"], 34, wide - 24)
-            price(out, middle, y + 244, card["price"], 34, wide - 20)
+            text(draw, middle, y + 216, card["name"], 40, wide - 24)
+            price(out, middle, y + 276, card["price"], 44, wide - 20)
         else:
-            text(draw, middle, y + 169, card["name"], 40, wide - 30)
-            text(draw, middle, y + 205, card["note"], 25, wide - 30, (221, 206, 255), 3)
-            price(out, middle, y + 246, card["price"], 35, wide - 30, card["on"])
+            text(draw, middle, y + 188, card["name"], NAME, wide - 30)
+            text(draw, middle, y + 230, card["note"], NOTE, wide - 30, (221, 206, 255), 4)
+            price(out, middle, y + 282, card["price"], 42, wide - 30, card["on"])
     return png(out)

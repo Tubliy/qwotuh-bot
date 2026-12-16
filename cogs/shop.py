@@ -37,18 +37,19 @@ class Item(NamedTuple):
 
 
 ITEMS = {
-    "color": Item("Name color", 10_000, "Yours until you change it"),
-    "role": Item("Your own role", 25_000, f"Name, color, icon. {DAYS} days"),
-    "emoji": Item("Your own emoji", 30_000, f"In the server for {DAYS} days"),
-    "boost": Item("Double XP", 10_000, f"Twice the XP for {BOOST_HOURS} hours"),
-    "party": Item("Coin party", 50_000, "Double coins for all, 1 hour"),
+    # Three to a row, in the picture and as buttons. Names and order are picked so three buttons fit next to each other on a phone.
+    "color": Item("Name color", 10_000, "Yours to keep"),
+    "emoji": Item("Own emoji", 30_000, f"For {DAYS} days"),
+    "party": Item("Coin party", 50_000, "Double coins for all"),
+    "role": Item("Own role", 25_000, f"For {DAYS} days"),
+    "boost": Item("Double XP", 10_000, f"For {BOOST_HOURS} hours"),
     "box": Item("Mystery box", BOX_PRICE, "Up to 50,000 inside"),
-    "shoutout": Item("Shoutout", 20_000, "He reads your message", "Your message"),
-    "song": Item("Pick a song", 15_000, "He plays it on stream", "Song and artist"),
-    "look": Item("Pick his filter", 15_000, "On his face for 10 minutes", "Which filter or effect"),
+    "shoutout": Item("Shoutout", 20_000, "He reads it out", "Your message"),
+    "song": Item("Pick a song", 15_000, "He plays it live", "Song and artist"),
+    "look": Item("Pick his filter", 15_000, "For 10 minutes", "Which filter or effect"),
     "dare": Item("Dare him", 40_000, "He does it live", "Your dare", "Nothing dangerous or against TikTok's rules. Those get refunded."),
     "game": Item("Pick the game", 50_000, "He plays it next", "Which game"),
-    "play": Item("Play with him", 75_000, "One round together, live", "Which game, and your name in it"),
+    "play": Item("Play with him", 75_000, "One round, live", "Which game, and your name in it"),
 }
 PRESTIGE_PRICE = 50_000  # times the rank, so Master Prestige is ten times this
 TABS = {  # what the button says, and the color around the cards
@@ -272,7 +273,7 @@ class Shop(commands.Cog):
             if tab == "prestige":
                 cards = [{
                     "picture": f"roles/{'master' if n == 10 else f'prestige-{n}'}.png",
-                    "name": "Master" if n == 10 else f"Prestige {n}", "note": "", "price": f"{PRESTIGE_PRICE * n:,}", "on": True,
+                    "name": "Master" if n == 10 else f"Prestige {n}", "note": "", "price": f"{PRESTIGE_PRICE * n // 1000}K", "on": True,
                 } for n in range(1, 11)]
             else:
                 cards = [{

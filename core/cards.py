@@ -21,8 +21,8 @@ def printable(name: str, fallback: str) -> str:
     return plain if plain and all(32 <= ord(c) < 127 for c in plain) else fallback
 
 
-def fit(draw: ImageDraw.ImageDraw, text: str, size: int, width: int) -> tuple[str, ImageFont.FreeTypeFont]:
-    while size > 20 and draw.textlength(text, font(size)) > width:
+def fit(draw: ImageDraw.ImageDraw, text: str, size: int, width: int, least: int = 20) -> tuple[str, ImageFont.FreeTypeFont]:
+    while size > least and draw.textlength(text, font(size)) > width:
         size -= 2
     while len(text) > 1 and draw.textlength(text, font(size)) > width:
         text = text[:-2].rstrip() + "…"
@@ -82,10 +82,10 @@ def welcome(avatar: bytes, name: str, number: int) -> io.BytesIO:
     return png(card)
 
 
-def rank(avatar: bytes, name: str, level: int, have: int, need: int, place: int, coins: int) -> io.BytesIO:
+def rank(avatar: bytes, name: str, level: int, have: int, need: int, place: int | None, coins: int) -> io.BytesIO:
     card, draw = with_avatar(avatar)
     write(draw, (285, 48), name, 52, 380)
-    write(draw, (285, 122), f"Level {level}   Rank #{place:,}", 34, 380, SOFT)
+    write(draw, (285, 122), f"Level {level}" + (f"   Rank #{place:,}" if place else ""), 34, 380, SOFT)
     x, y, width, height = 285, 184, 380, 34
     draw.rounded_rectangle((x - 4, y - 4, x + width + 4, y + height + 4), 21, fill=DARK)
     if filled := round(width * min(1, have / need)):

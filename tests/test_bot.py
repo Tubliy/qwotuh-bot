@@ -22,7 +22,7 @@ from PIL import Image, ImageDraw
 
 import qwotuhbot
 from cogs.community import Community
-from cogs.economy import Economy, level_for, xp_for
+from cogs.economy import Board, Economy, level_for, xp_for
 from cogs.fun import rps_result
 from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, Duel, Games, slot_payout
 from cogs.gifts import Gifts
@@ -36,7 +36,7 @@ from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, Sho
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
-from core import cards, config, lookup
+from core import cards, config, lookup, shop_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
 from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_room, read_videos, step
@@ -1641,7 +1641,7 @@ def test_shop_pages_are_complete():
         draw = ImageDraw.Draw(Image.new("RGB", (9, 9)))
         for tab in TABS:
             picture = Image.open((await shop.picture(tab)).fp)
-            assert picture.size == (1200, 1000)
+            assert picture.size == (shop_art.W, shop_art.H)
             page = await shop.counter(member, tab)
             rows = [len(row["components"]) for row in page["view"].to_components()]
             assert max(rows) <= 5 and len(rows) <= 5
@@ -1649,8 +1649,8 @@ def test_shop_pages_are_complete():
         assert all(ShopButton.__discord_ui_compiled_template__.fullmatch(i) for i in seen)
         assert {i.split(":")[2] for i in seen if ":buy:" in i} == {*ITEMS, "prestige"}
         for key, item in ITEMS.items():  # nothing gets cut off with "…" on its card
-            for words, size in ((item.name, 40), (item.note, 25)):
-                assert cards.fit(draw, words, size, 335)[0] == words, words
+            for words, size in ((item.name, shop_art.NAME), (item.note, shop_art.NOTE)):
+                assert cards.fit(draw, words, size, 335)[1].size == size, words  # full size, so it can be read on a phone
             assert key in ("boost", "party", "box") or len(shop.form(key).to_dict()["title"]) <= 45
         worth = sum((ITEMS["boost"].price if prize == BOOST else prize) * n for prize, n in BOX.items()) / sum(BOX.values())
         assert sum(BOX.values()) == 1000 and 0.8 < worth / BOX_PRICE < 0.95
@@ -2010,6 +2010,71 @@ def test_bought_roles_come_back_on_rejoin():
         cog.bot = NS(db=db, get_cog=lambda _: NS(give_tiers=AsyncMock()))
         await cog.give_roles(member)
         assert {r.name for r in member.roles} == {"Viewers", "Color #F472B6"}
+        await db.close()
+    asyncio.run(go())
+
+
+# --- leaderboard ---
+def test_leaderboard_leaves_out_admins_and_shows_your_own_place():
+    async def go():
+        db, guild, shop = await open_shop()
+        cog = Economy(shop.bot)
+        red = cards.png(Image.new("RGB", (64, 64), "red")).getvalue()
+        for i in range(1, 16):
+            member = ShopMember(guild, i)
+            member.display_name = member.name = f"member{i}"
+            member.guild_permissions = NS(administrator=i == 1)
+            asset = NS(url=f"https://x/{i}", read=AsyncMock(return_value=red))
+            if i == 3:  # fails once
+                asset.read.side_effect = [discord.NotFound(NS(status=404, reason="gone"), "gone"), red, red]
+            member.display_avatar = NS(replace=lambda asset=asset, **_: asset)
+            await db.earn(i, coins=100_000 - i * 1000, gifted=i, xp=i * 100)
+        await db.earn(99, coins=10**9)  # left the server
+        assert [m.id for m, _ in await cog.ranking(guild, "coins")] == list(range(2, 16))
+        assert [m.id for m, _ in await cog.ranking(guild, "xp")] == list(range(15, 1, -1))
+
+        async def spots(viewer, by="coins"):
+            with patch("cogs.economy.board_art.board", return_value=io.BytesIO()) as draw:
+                page = await cog.board(guild.members[viewer], by)
+            return page["content"], [(p["place"], p["name"], p["value"], p["me"]) for p in draw.call_args.args[0]]
+        line, seen = await spots(15)
+        assert line == "You're **#14** of 14." and seen[0] == (1, "member2", "98,002", False)
+        assert len(seen) == 11 and seen[-1] == (14, "member15", "85,015", True)
+        line, seen = await spots(2)
+        assert line == "You're **#1** of 14." and seen[0][3] and seen[-1][:2] == (11, "member12")
+        line, seen = await spots(1)
+        assert "Admins" in line and not any(me for *_, me in seen) and "member1" not in [name for _, name, *_ in seen]
+        assert guild.members[3].display_avatar.replace().read.await_count == 2  # tried again, then kept
+        assert (await spots(15, "xp"))[1][0][2] == "Level 5"
+
+        page = await cog.board(guild.members[4], "coins")  # drawn for real
+        assert Image.open(page["file"].fp).size[0] == 1200 and guild.members[5].display_avatar.replace().read.await_count == 1
+        await db.run("DELETE FROM users WHERE user_id > 3")
+        assert Image.open((await cog.board(guild.members[4], "xp"))["file"].fp).size[0] == 1200
+        await db.run("DELETE FROM users")
+        assert "file" not in await cog.board(guild.members[4], "coins")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_leaderboard_buttons_only_change_your_own():
+    async def go():
+        db, guild, shop = await open_shop()
+        cogs, me, other = {"Economy": Economy(shop.bot)}, ShopMember(guild, 1), ShopMember(guild, 2)
+        shop.bot.get_cog = cogs.get
+        assert PRESTIGE_PRICE % 1000 == 0  # the picture says 50K
+        cogs["Economy"].board = AsyncMock(side_effect=lambda member, by: {"content": by, "view": Board(by), "file": NS()})
+        mine, not_mine = press(shop, me, opened_by=me), press(shop, me, opened_by=other)
+        levels = next(b for b in Board().children if b.label == "Levels")
+        await levels.callback(mine)
+        await levels.callback(not_mine)
+        assert mine.edit_original_response.call_args.kwargs["content"] == "xp" and not mine.followup.send.await_count
+        assert len(mine.edit_original_response.call_args.kwargs["attachments"]) == 1
+        assert not_mine.followup.send.call_args.kwargs["ephemeral"] and not not_mine.edit_original_response.await_count
+        assert Board().is_persistent()
+        cogs["Economy"].board = AsyncMock(return_value={"content": "Nobody yet.", "view": Board()})
+        await levels.callback(mine)
+        assert mine.edit_original_response.call_args.kwargs["attachments"] == []
         await db.close()
     asyncio.run(go())
 

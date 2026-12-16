@@ -4,12 +4,14 @@ import random
 import time
 from functools import partial
 
+import aiohttp
 import discord
-from discord import app_commands
+from discord import app_commands, ui
 from discord.ext import commands
 
 from cogs.games import NOT_ENOUGH
-from core import cards, config, lookup
+from cogs.shop import theirs
+from core import board_art, cards, config, lookup
 
 EARN, EARN_EVERY = 100, 60  # coins, and the seconds in between
 DAILY = (1000, 2000, 2500, 3000, 3500, 4000, 5000, 6000)
@@ -29,12 +31,46 @@ def xp_for(level: int) -> int:
     return 50 * level * (level + 1)
 
 
+class Board(ui.View):
+    """Under the leaderboard. Works after a restart too."""
+
+    def __init__(self, by: str = "coins"):
+        super().__init__(timeout=None)
+        for key, label in (("coins", "Coins"), ("xp", "Levels")):
+            button = ui.Button(
+                label=label, custom_id=f"top:{key}",
+                style=discord.ButtonStyle.primary if key == by else discord.ButtonStyle.secondary)
+            button.callback = partial(self.turn, by=key)
+            self.add_item(button)
+
+    async def turn(self, interaction: discord.Interaction, by: str) -> None:
+        """Changes their own leaderboard. On someone else's, they get one only they see."""
+        mine = theirs(interaction)
+        await interaction.response.defer(ephemeral=not mine, thinking=not mine)
+        economy = interaction.client.get_cog("Economy")
+        async with economy.turning:
+            page = await economy.board(interaction.user, by)
+            if mine:
+                picture = page.pop("file", None)
+                await interaction.edit_original_response(attachments=[picture] if picture else [], **page)
+            else:
+                await interaction.followup.send(**page, ephemeral=True)
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, _):
+        await interaction.client.on_slash_error(interaction, error)
+
+
 class Economy(commands.Cog):
     """Q Coins and levels"""
 
     def __init__(self, bot):
         self.bot = bot
         self.last: dict[int, float] = {}
+        self.faces: dict[str, bytes] = {}  # profile pictures on the last leaderboard, so switching it is quick
+        self.turning = asyncio.Lock()  # one press after the other, so the last one is what stays
+
+    async def cog_load(self):
+        self.bot.add_view(Board())
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -72,6 +108,41 @@ class Economy(commands.Cog):
         embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
         await ctx.send(embed=embed)
 
+    async def ranking(self, guild: discord.Guild, by: str) -> list[tuple[discord.Member, int]]:
+        """Best first. Admins aren't in it, because they can give themselves coins with /qset."""
+        column = "xp" if by == "xp" else "coins + gifted"
+        rows = await self.bot.db.all(f"SELECT user_id, {column} v FROM users WHERE {column} > 0 ORDER BY v DESC, user_id")
+        return [(member, row["v"]) for row in rows
+                if (member := guild.get_member(row["user_id"])) and not member.guild_permissions.administrator]
+
+    async def photo(self, member: discord.Member) -> tuple[str, bytes | None]:
+        asset = member.display_avatar.replace(size=256, format="png")  # a still, also of a moving one
+        try:
+            return asset.url, self.faces.get(asset.url) or await asyncio.wait_for(asset.read(), 5)
+        except (discord.HTTPException, aiohttp.ClientError, asyncio.TimeoutError):  # one missing picture can't stop the rest
+            return asset.url, None
+
+    async def board(self, viewer: discord.Member, by: str) -> dict:
+        """The top 10, and whoever asked for it in the last spot. If they're already up there, number 11 has it."""
+        ranked = await self.ranking(viewer.guild, by)
+        mine = next((i for i, (member, _) in enumerate(ranked) if member.id == viewer.id), None)
+        if viewer.guild_permissions.administrator:
+            line = "Admins aren't on here, because they can give themselves coins."
+        else:
+            line = "Chat here or on the live to get on the board." if mine is None else f"You're **#{mine + 1:,}** of {len(ranked):,}."
+        spots = [*range(min(10, len(ranked))), *([mine if mine and mine > 9 else 10] if len(ranked) > 10 else [])]
+        if not spots:
+            return {"content": "Nobody yet.", "view": Board(by)}
+        photos = await asyncio.gather(*(self.photo(ranked[i][0]) for i in spots))
+        self.faces = {url: photo for url, photo in photos if photo}
+        coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+        people = [{
+            "place": i + 1, "name": cards.printable(ranked[i][0].display_name, ranked[i][0].name), "avatar": avatar or coin,
+            "value": f"Level {level_for(ranked[i][1])}" if by == "xp" else f"{ranked[i][1]:,}", "me": i == mine,
+        } for i, (_, avatar) in zip(spots, photos)]
+        picture = await self.bot.get_cog("Games").draw(partial(board_art.board, people, by != "xp"))
+        return {"content": line, "view": Board(by), "file": discord.File(picture, "leaderboard.png")}
+
     @commands.hybrid_command()
     async def rank(self, ctx, member: discord.Member = None):
         """See a level and how far the next one is."""
@@ -79,12 +150,12 @@ class Economy(commands.Cog):
         member = member or ctx.author
         data = await self.bot.db.user(member.id)
         xp = data["xp"]
-        place = await self.bot.db.one("SELECT COUNT(*) + 1 n FROM users WHERE xp > ?", xp)
+        place = next((i for i, (m, _) in enumerate(await self.ranking(ctx.guild, "xp"), 1) if m.id == member.id), None)
         level = level_for(xp)
         have, need = xp - xp_for(level), xp_for(level + 1) - xp_for(level)
         avatar = await member.display_avatar.replace(size=256, static_format="png").read()
         picture = await asyncio.to_thread(
-            cards.rank, avatar, cards.printable(member.display_name, member.name), level, have, need, place["n"], data["total"],
+            cards.rank, avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["total"],
         )
         await ctx.send(file=discord.File(picture, "rank.png"))
 
@@ -108,22 +179,12 @@ class Economy(commands.Cog):
         await ctx.send(f"{ctx.author.mention} sent **{amount:,}** {config.COIN} to {member.mention}")
 
     @commands.hybrid_command()
+    @commands.cooldown(1, 10, commands.BucketType.user)
     @app_commands.choices(by=[app_commands.Choice(name="Coins", value="coins"), app_commands.Choice(name="Level", value="xp")])
     async def leaderboard(self, ctx, by: str = "coins"):
         """Top 10 by coins or level."""
-        column = "xp" if by in ("xp", "level") else "coins + gifted"
-        rows = await self.bot.db.all(f"SELECT user_id, {column} v FROM users WHERE {column} > 0 ORDER BY {column} DESC LIMIT 50")
-        lines = []
-        for row in rows:
-            if member := ctx.guild.get_member(row["user_id"]):
-                value = f"level {level_for(row['v'])}" if column == "xp" else f"{row['v']:,} {config.COIN}"
-                lines.append(f"**{len(lines) + 1}.** {member.mention}: {value}")
-            if len(lines) == 10:
-                break
-        await ctx.send(embed=discord.Embed(
-            title="Top levels" if column == "xp" else "Richest members",
-            description="\n".join(lines) or "Nobody yet.", color=config.AMBER,
-        ))
+        await ctx.defer()
+        await ctx.send(**await self.board(ctx.author, by))
 
     @commands.hybrid_command()
     @commands.has_permissions(administrator=True)
