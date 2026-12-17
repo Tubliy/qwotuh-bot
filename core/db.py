@@ -51,6 +51,10 @@ CREATE TABLE IF NOT EXISTS gifts (
 );
 CREATE INDEX IF NOT EXISTS gifts_sender ON gifts(tiktok_id);
 CREATE INDEX IF NOT EXISTS gifts_stream ON gifts(stream);
+CREATE TABLE IF NOT EXISTS gifters (  -- the small profile picture TikTok sent with their last gift. The link works for two days
+    tiktok_id TEXT PRIMARY KEY,
+    photo TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS attendance (
     stream INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
@@ -444,13 +448,27 @@ class Database:
         row = await self.one("SELECT user_id FROM links WHERE tiktok_id = ?", tiktok_id)
         return row["user_id"] if row else None
 
-    async def add_gift(self, key: str, stream: int, tiktok_id: str, handle: str, name: str, count: int, diamonds: int) -> bool:
+    async def add_gift(
+        self, key: str, stream: int, tiktok_id: str, handle: str, name: str, count: int, diamonds: int, photo: str = "",
+    ) -> bool:
         """Save a gift. False if this exact one was already saved."""
-        cur = await self.run(
-            "INSERT OR IGNORE INTO gifts (key, stream, tiktok_id, handle, name, count, diamonds, created) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", key, stream, tiktok_id, handle, name, count, diamonds, time.time(),
+        async with self.writing():
+            cur = await self.conn.execute(
+                "INSERT OR IGNORE INTO gifts (key, stream, tiktok_id, handle, name, count, diamonds, created) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (key, stream, tiktok_id, handle, name, count, diamonds, time.time()),
+            )
+            if photo:
+                await self.conn.execute("INSERT OR REPLACE INTO gifters VALUES (?, ?)", (tiktok_id, photo))
+            return cur.rowcount == 1
+
+    async def top_gifters(self, start: int = 0, end: int = 2**62, limit: int = -1) -> list[aiosqlite.Row]:
+        """Everyone who gifted in the streams from start until end, with the most first. who is set if they're linked."""
+        return await self.all(  # with a single MAX, SQLite takes the handle from that same row, so it's their newest
+            "SELECT g.tiktok_id, g.handle, MAX(g.created) last, SUM(g.diamonds) d, l.user_id who, p.photo, "
+            "SUM(CASE WHEN g.paid_to IS NULL THEN g.diamonds ELSE 0 END) waiting "
+            "FROM gifts g LEFT JOIN links l USING (tiktok_id) LEFT JOIN gifters p USING (tiktok_id) "
+            "WHERE g.stream >= ? AND g.stream < ? GROUP BY g.tiktok_id ORDER BY d DESC, last LIMIT ?", start, end, limit,
         )
-        return cur.rowcount == 1
 
     async def pay_gifts(self, user_id: int, tiktok_id: str) -> int:
         """Pay out every unpaid gift from this account. Returns the diamonds paid for."""

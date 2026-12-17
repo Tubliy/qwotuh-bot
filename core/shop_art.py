@@ -11,6 +11,7 @@ W, H, HEAD, EDGE, GAP = 1200, 1080, 350, 30, 22
 NAME, NOTE = 46, 32  # a phone shows the page at about a quarter of its size, so nothing smaller than this
 ART = config.ROOT / "assets"
 INK, GOLD = (16, 6, 40), (255, 205, 40)
+COIN, DIAMOND = "games/qcoin.png", "games/diamond.png"
 
 
 @lru_cache(maxsize=24)  # about what one picture needs, because hosts have little memory
@@ -49,8 +50,8 @@ def text(
     draw.text((x, y), words, color, f, anchor=anchor, stroke_width=max(3, f.size // 9) if edge is None else edge, stroke_fill=INK)
 
 
-def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int, coin: bool = True) -> None:
-    """A gold pill, centered on x, y."""
+def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int, coin: str = COIN) -> None:
+    """A gold pill, centered on x, y. coin is the little picture in it, and can be empty."""
     draw = ImageDraw.Draw(page)
     amount, f = fit(draw, amount, size, width - (size + 34 if coin else 24))
     wide = round(draw.textlength(amount, f)) + (size + 34 if coin else 28)
@@ -59,7 +60,7 @@ def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int,
     page.paste(INK, (left - 5, top - 5), rounded((wide + 10, tall + 12), tall // 2 + 5))
     page.paste(shade((wide, tall), (255, 222, 89), (250, 165, 15)), (left, top), rounded((wide, tall), tall // 2))
     if coin:
-        face = icon("games/qcoin.png", size)
+        face = icon(coin, size)
         page.paste(face, (left + 8, y - size // 2), face)
     draw.text((left + (size + 14 if coin else 14), y), amount, INK, f, anchor="lm")
 
@@ -93,5 +94,5 @@ def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> bytes:
         else:
             text(draw, middle, y + 188, card["name"], NAME, wide - 30)
             text(draw, middle, y + 230, card["note"], NOTE, wide - 30, (221, 206, 255), 4)
-            price(out, middle, y + 282, card["price"], 42, wide - 30, card["on"])
+            price(out, middle, y + 282, card["price"], 42, wide - 30, COIN if card["on"] else "")
     return jpeg(out)

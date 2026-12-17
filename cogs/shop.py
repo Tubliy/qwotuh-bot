@@ -120,8 +120,8 @@ def clean_name(guild: discord.Guild, name: str, own: discord.Role | None) -> str
         c for c in name if c.isprintable() or c.isspace() or c == "‍" or "\U000e0020" <= c <= "\U000e007f").split())
 
 
-def small_picture(data: bytes) -> bytes:
-    """Any picture as a PNG that Discord takes as an emoji."""
+def small_picture(data: bytes, size: int = 128) -> bytes:
+    """Any picture as a small PNG. Discord takes one of 128 as an emoji."""
     try:
         with Image.open(io.BytesIO(data)) as im:
             # Progressive ones can't be opened small. One made of thousands of layers would keep the bot busy for minutes
@@ -132,7 +132,7 @@ def small_picture(data: bytes) -> bytes:
             ImageOps.exif_transpose(im, in_place=True)  # a copy would need the memory twice
             if im.mode != "RGB":
                 im = im.convert("RGBA")
-            im.thumbnail((128, 128), Image.LANCZOS)
+            im.thumbnail((size, size), Image.LANCZOS)
             im = im.convert("RGBA")
             out = io.BytesIO()
             im.save(out, "PNG", optimize=True)

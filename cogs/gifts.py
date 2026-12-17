@@ -1,9 +1,12 @@
-"""Joins qwotuh's TikTok live, pays Q Coins for gifts and chatting there, and keeps the stream's hype going."""
+"""Joins qwotuh's TikTok live, pays Q Coins for gifts and chatting there, and posts the day's top gifters when he's done."""
 import asyncio
+import io
 import logging
 import re
 import time
+from functools import partial
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -12,9 +15,11 @@ from TikTokLive.client.web.web_settings import WebDefaults
 from TikTokLive.events import CommentEvent, GiftEvent
 
 from cogs.economy import EARN, EARN_EVERY
-from core import config, lookup
+from cogs.shop import small_picture
+from core import board_art, cards, config, drawing, lookup
 from core.db import LINK_MINUTES
-from core.live import IDLE, RESUME_WINDOW
+from core.live import IDLE
+from core.shop_art import DIAMOND
 
 log = logging.getLogger("gifts")
 CODE = re.compile(r"\blink[\s-]*(\d{5})\b", re.I)
@@ -23,11 +28,20 @@ TIERS = ((100, "Supporter"), (1_000, "Super Supporter"), (10_000, "Legend Suppor
 HYPE_GOALS = (1_000, 5_000, 10_000, 25_000, 50_000)  # diamonds in one stream
 HYPE_MINUTES = 15
 RETRY = (60, 120, 300, 600)
+REALLY_OVER = 3600  # he sometimes ends a stream on purpose and starts again, so the top gifters wait this long
+TOO_LATE = 24 * 3600  # after this nobody needs the post anymore
+SEND_AGAIN = (30, 120, 300)  # when Discord is down
+SHOWN = 11  # gifters on the picture: three big ones and four full rows
 
 
 def bar(have: int, need: int, width: int = 14) -> str:
     filled = min(width, width * have // need)
     return "█" * filled + "░" * (width - filled)
+
+
+def who(row) -> str:
+    """A linked member, or their name on TikTok."""
+    return f"<@{row['who']}>" if row["who"] else f"**@{discord.utils.escape_markdown(row['handle'])}**"
 
 
 class Gifts(commands.Cog):
@@ -36,7 +50,7 @@ class Gifts(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.client: TikTokLiveClient | None = None
-        self.stream = 0
+        self.stream, self.room = 0, ""
         self.chatted: dict[str, float] = {}  # when each TikTok account's last message was looked at
         self.fails, self.retry_at = 0, 0.0
         self.hype_lock = asyncio.Lock()
@@ -45,9 +59,11 @@ class Gifts(commands.Cog):
 
     async def cog_load(self):
         self.watch.start()
+        self.tops.start()
 
     async def cog_unload(self):
         self.watch.cancel()
+        self.tops.cancel()
         await self.leave()
 
     # --- connection ---
@@ -58,31 +74,44 @@ class Gifts(commands.Cog):
             state = {**IDLE, **await self.bot.db.get("live", IDLE)}
             if state["active"] and "tiktok" in state["platforms"]:
                 if self.stream != int(state["started"]):
-                    await self.recap(self.stream)  # only matters if a new stream replaced one nobody closed
                     self.stream = int(state["started"])
                     self.chatted.clear()
                     self.fails, self.retry_at = 0, 0.0
+                live = self.bot.get_cog("Live")
+                room = live.tiktok.stream.get("room", "") if live.last.get("tiktok") else ""
+                if room and room != self.room:  # he ended it and went on in a new one, which can be the same stream for us
+                    self.room = room
+                    self.fails, self.retry_at = 0, 0.0
+                    if self.client and str(self.client.room_id) != room:
+                        await self.leave()
                 if not (self.client and self.client.connected) and time.time() >= self.retry_at:
-                    await self.join()
+                    await self.join(room)
             else:
                 await self.leave()
-                if not state["active"] and time.time() - state["ended"] > RESUME_WINDOW:  # it can't resume any more
-                    await self.recap(int(state["started"]))
-                    self.stream = 0  # done, so the next stream can't post it again
         except Exception:
             log.exception("TikTok watch round failed")
 
+    @tasks.loop(seconds=20)
+    async def tops(self):
+        """On its own, so a post that takes long never keeps the bot out of the live."""
+        try:
+            await self.tally({**IDLE, **await self.bot.db.get("live", IDLE)})
+        except Exception:
+            log.exception("Top gifters round failed")
+
     @watch.before_loop
+    @tops.before_loop
     async def ready(self):
         await self.bot.wait_until_ready()
 
-    async def join(self) -> None:
+    async def join(self, room: str = "") -> None:
+        """With the room it doesn't have to look for it on his page, which TikTok doesn't always let through."""
         await self.leave()
         client = TikTokLiveClient(unique_id=f"@{config.TIKTOK_USER}")
         client.add_listener(GiftEvent, self.on_gift)
         client.add_listener(CommentEvent, self.on_comment)
         try:
-            task = await client.start(process_connect_events=False)
+            task = await client.start(process_connect_events=False, room_id=int(room or 0))
             for _ in range(150):  # start() returns before TikTok has accepted the connection
                 if client.connected or task.done():
                     break
@@ -111,7 +140,8 @@ class Gifts(commands.Cog):
     @staticmethod
     async def discard(client) -> None:
         try:
-            await client.disconnect(close_client=True)
+            await client.disconnect()
+            await client.web.close()
         except Exception as e:
             log.debug("Closing the TikTok client: %s", e)
 
@@ -134,7 +164,8 @@ class Gifts(commands.Cog):
             return
         sender, handle = str(event.user.id), event.user.display_id or "someone"
         key = str(getattr(event.common, "msg_id", 0) or f"{sender}-{time.time()}")
-        if not await self.bot.db.add_gift(key, self.stream, sender, handle, event.gift.name, count, diamonds):
+        photo = next(iter(event.user.avatar_thumb.url_list), "") if event.user.avatar_thumb else ""
+        if not await self.bot.db.add_gift(key, self.stream, sender, handle, event.gift.name, count, diamonds, photo):
             return
         user_id = await self.bot.db.linked(sender)
         if user_id:
@@ -211,26 +242,123 @@ class Gifts(commands.Cog):
             f"Double coins for everyone until <t:{int(until)}:t>."
         )
 
-    async def recap(self, stream: int) -> None:
-        if not stream or await self.bot.db.get("recap") == stream:
+    # --- the day's top gifters ---
+    async def tally(self, state: dict) -> None:
+        """One post a day. If he comes back after it, one with the whole day's total takes its place."""
+        if not self.bot.home or self.bot.home.unavailable:
+            return  # while Discord reconnects it knows no channels, which doesn't mean they're gone
+        day, told = int(state["day"] or state["started"]), await self.bot.db.get("recap")
+        if not isinstance(told, dict) or told["day"] != day:
+            if state["active"] and "tiktok" in state["platforms"] and self.stream < day:
+                return  # until the other loop moves on, gifts still go under the old day, so its post has to wait for them
+            if isinstance(told, dict):
+                await self.post_top(told, state["ended"], day)  # the bot was off when that day ended
+                told = await self.bot.db.get("recap")
+            old = told.get("old", []) if isinstance(told, dict) else []
+            told = {"day": day, "ended": 0, "total": 0, "channel": None, "post": None, "old": old}
+            await self.bot.db.set("recap", told)
+        if told.get("old"):
+            told = await self.tidy(told)
+        if not state["active"] and time.time() - state["ended"] >= REALLY_OVER:
+            await self.post_top(told, state["ended"])
+
+    async def post_top(self, told: dict, ended: float, until: int = 2**62) -> None:
+        """told is what the last post for this day said, ended is when his last stream did."""
+        guild = self.bot.home
+        channel = guild and lookup.channel(guild, "announcements")
+        if told["ended"] == ended or time.time() - ended > TOO_LATE or not channel:
             return
-        await self.bot.db.set("recap", stream)
-        rows = await self.bot.db.all(
-            "SELECT handle, SUM(diamonds) d, MAX(paid_to) who FROM gifts WHERE stream = ? "
-            "GROUP BY tiktok_id ORDER BY d DESC", stream,
-        )
-        if not rows:
+        rows = await self.bot.db.top_gifters(told["day"], until)
+        now = {**told, "ended": ended, "total": sum(r["d"] for r in rows)}
+        if now["total"] == told["total"]:
+            return await self.bot.db.set("recap", now)
+        top = [{**r, "who": member and member.id, "member": member} for r in rows[:SHOWN]  # whoever left is only on TikTok now
+               for member in [guild.get_member(r["who"]) if r["who"] else None]]
+        try:
+            picture = await self.top_picture(top)
+        except Exception:
+            log.exception("Top gifters not drawn, so they're only written out")
+            picture = None
+        places = ("🥇", "🥈", "🥉", *(f"**{i}.**" for i in range(4, SHOWN + 1)))
+        lines = [f"{place} {who(r)}: {r['d']:,} 💎" for place, r in zip(places, top[:3] if picture else top)]
+        people = "1 person" if len(rows) == 1 else f"{len(rows):,} people"
+        lines.append(f"-# {people} gifted {now['total']:,} diamonds. Thank you! 💜")
+        if waiting := sum(r["waiting"] for r in rows):
+            lines.append(f"-# {waiting * config.COINS_PER_DIAMOND:,} Q Coins are unclaimed. Use `/link` on his next live to get yours.")
+        await self.bot.db.set("recap", now)  # saved first: a missed post is better than one every 20 seconds
+        post = await self.send_top(channel, "\n".join((f"**Top gifters of <t:{told['day']}:D>**", *lines)), picture, str(int(ended)))
+        if not post:
             return
-        total = sum(r["d"] for r in rows)
-        embed = discord.Embed(title="Stream recap", color=config.VIOLET, description="\n".join(
-            f"**{i}.** {f'<@{r[2]}>' if r['who'] else '@' + discord.utils.escape_markdown(r['handle'])}: {r['d']:,} 💎"
-            for i, r in enumerate(rows[:5], 1)
-        ))
-        embed.add_field(name="Gifters", value=f"{len(rows):,}")
-        embed.add_field(name="Diamonds", value=f"{total:,}")
-        if waiting := sum(r["d"] for r in rows if not r["who"]):
-            embed.set_footer(text=f"{waiting * config.COINS_PER_DIAMOND:,} Q Coins are unclaimed. Use /link to get yours.")
-        await self.say(embed=embed)
+        old = [*now.get("old", []), *([[told["channel"], told["post"]]] if told["post"] else [])]
+        now = {**now, "channel": channel.id, "post": post.id, "old": old}
+        await self.bot.db.set("recap", now)
+        await self.tidy(now)
+
+    async def tidy(self, told: dict) -> dict:
+        """Take down the day's earlier posts. One that can't go now is tried again next round."""
+        left = []
+        for channel_id, post in told["old"]:
+            channel = self.bot.home and self.bot.home.get_channel(channel_id)
+            try:
+                if channel:
+                    await channel.get_partial_message(post).delete()
+            except (discord.NotFound, discord.Forbidden):
+                pass  # gone already, or it never will be
+            except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+                log.warning("An earlier top gifters post is still up: %s: %s", type(e).__name__, e)
+                left.append([channel_id, post])
+        told = {**told, "old": left}
+        await self.bot.db.set("recap", told)
+        return told
+
+    @staticmethod
+    async def send_top(channel: discord.TextChannel, text: str, picture: bytes | None, nonce: str) -> discord.Message | None:
+        for wait in (*SEND_AGAIN, 0):
+            try:
+                return await channel.send(
+                    text, file=discord.File(io.BytesIO(picture), "gifters.jpg") if picture else discord.utils.MISSING,
+                    allowed_mentions=discord.AllowedMentions.none(), nonce=nonce,  # the same one again is posted once
+                )
+            except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as e:
+                if not wait or isinstance(e, discord.HTTPException) and e.status < 500:
+                    log.error("Top gifters not posted: %s: %s", type(e).__name__, e)
+                    return None
+                await asyncio.sleep(wait)
+
+    async def top_picture(self, top: list[dict]) -> bytes:
+        people = [{
+            "place": i, "name": cards.printable(m.display_name, m.name) if (m := r["member"]) else r["handle"], "avatar": photo,
+            "value": f"{r['d']:,}", "me": False,
+        } for i, (r, photo) in enumerate(zip(top, await self.faces(top)), 1)]
+        return await drawing.draw(partial(board_art.board, people, DIAMOND, "gifters"))
+
+    async def faces(self, top: list[dict]) -> list[bytes]:
+        """From Discord for linked members, else from TikTok: the good one on their page, or the tiny one that came with the gift."""
+        live, ask, faces = self.bot.get_cog("Live"), True, []
+        for row in top:
+            if row["member"]:
+                faces.append(await self.bot.get_cog("Economy").photo(row["member"]))
+                continue
+            links = [row["photo"] or ""]
+            if ask:
+                try:
+                    links.insert(0, await live.avatar(row["handle"], row["tiktok_id"]))
+                except (aiohttp.ClientError, asyncio.TimeoutError) as e:  # blocked, and asking on would only make it longer
+                    log.warning("TikTok pages not loaded: %s: %s", type(e).__name__, e)
+                    ask = False
+                except Exception as e:
+                    log.warning("No picture on a TikTok page: %s: %s", type(e).__name__, e)
+            faces.append(await self.first_picture(links) or (config.ROOT / "assets" / DIAMOND).read_bytes())
+        return faces
+
+    async def first_picture(self, links: list[str]) -> bytes | None:
+        for link in links:
+            if data := await self.bot.get_cog("Live").picture(link):
+                try:
+                    return await drawing.draw(partial(small_picture, data, 256))
+                except commands.BadArgument:
+                    pass
+        return None
 
     async def say(self, text: str | None = None, **extra) -> None:
         guild = self.bot.home
@@ -270,19 +398,14 @@ class Gifts(commands.Cog):
 
     @commands.hybrid_command()
     @app_commands.choices(when=[
-        app_commands.Choice(name="This stream", value="stream"), app_commands.Choice(name="All time", value="all"),
+        app_commands.Choice(name="Latest stream", value="stream"), app_commands.Choice(name="All time", value="all"),
     ])
     async def gifters(self, ctx: commands.Context, when: str = "all"):
-        """Top gifters, this stream or all time."""
-        stream = int((await self.bot.db.get("live", IDLE))["started"])
-        where, args = ("WHERE stream = ?", (stream,)) if when == "stream" else ("", ())
-        rows = await self.bot.db.all(
-            f"SELECT handle, SUM(diamonds) d, MAX(paid_to) who FROM gifts {where} GROUP BY tiktok_id ORDER BY d DESC LIMIT 10",
-            *args,
-        )
+        """Top gifters, of the latest stream or all time."""
+        state = {**IDLE, **await self.bot.db.get("live", IDLE)}  # everything he streamed that day, like the post about it
+        rows = await self.bot.db.top_gifters(int(state["day"] or state["started"]) if when == "stream" else 0, limit=10)
         lines = [
-            f"**{i}.** {f'<@{r[2]}>' if r['who'] else '@' + discord.utils.escape_markdown(r['handle'])}: {r['d']:,} 💎"
-            for i, r in enumerate(rows, 1)
+            f"**{i}.** {who(r)}: {r['d']:,} 💎" for i, r in enumerate(rows[:10], 1)
         ]
         embed = discord.Embed(title="Top gifters", description="\n".join(lines) or "Nobody yet.", color=config.CORAL)
         embed.set_footer(text=f"1 diamond = {config.COINS_PER_DIAMOND} Q Coins. Use /link to connect your TikTok.")

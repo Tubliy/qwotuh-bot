@@ -3,13 +3,14 @@ import asyncio
 import io
 import logging
 import time
+from urllib.parse import quote
 
 import aiohttp
 import discord
 from discord.ext import commands, tasks
 
 from core import config, lookup
-from core.live import IDLE, TikTok, Twitch, read_fans, read_videos, step
+from core.live import IDLE, TikTok, Twitch, read_avatar, read_fans, read_videos, step
 
 log = logging.getLogger("live")
 URLS = {
@@ -20,6 +21,7 @@ REFRESH = 5 * 60  # how often the viewer count on the post is updated
 BLIND_ROUNDS = 30  # failed TikTok checks in a row before the staff hear about it
 NEW_VIDEO = 48 * 3600  # older videos are never announced as new
 VIDEO_FAILS = 36  # failed checks in a row, so six hours, before it counts as broken
+BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 LABELS = {"tiktok": "Watch on TikTok", "twitch": "Watch on Twitch"}
 
 
@@ -153,10 +155,9 @@ class Live(commands.Cog):
             return "no_channel"
         before = {**IDLE, **(self.unsaved or await self.bot.db.get("live", IDLE))}
         now = time.time()
-        room = self.tiktok.stream if self.tiktok and status.get("tiktok") else {}
+        # What TikTok last said, unless that check failed: /golive while it can't check mustn't take an old stream's start
+        room = self.tiktok.stream if self.tiktok and status.get("tiktok") and (not manual or self.last.get("tiktok")) else {}
         action, state = step(before, status, now, manual, min(room.get("started", 0), now))
-        if action == "announce" and now - 86400 < room.get("started", 0) < now:
-            state["started"] = room["started"]  # when the stream really began, not when it was noticed
         if state["active"]:
             state["title"] = room.get("title") or state["title"]
             state["peak"] = max(state["peak"], room.get("viewers", 0))
@@ -194,15 +195,26 @@ class Live(commands.Cog):
 
     async def cover(self, url: str) -> discord.File | None:
         """TikTok's cover links stop working after a while, so the picture goes in the post itself."""
+        data = await self.picture(url)
+        return discord.File(io.BytesIO(data), "live.jpg") if data else None
+
+    async def avatar(self, handle: str, tiktok_id: str) -> str:
+        """The link to someone's profile picture on TikTok, big enough to look good."""
+        async with self.http.get(f"https://www.tiktok.com/@{quote(handle)}", headers={"User-Agent": BROWSER}) as r:
+            r.raise_for_status()
+            page = await r.text()
+        return read_avatar(page, tiktok_id)
+
+    async def picture(self, url: str) -> bytes | None:
         if not url.startswith("https://"):
             return None
         try:
             async with self.http.get(url) as r:
                 r.raise_for_status()
                 data = await r.read()
-            return discord.File(io.BytesIO(data), "live.jpg") if 0 < len(data) <= 8_000_000 else None
+            return data if 0 < len(data) <= 8_000_000 else None
         except Exception as e:
-            log.warning("Stream cover not loaded: %s", type(e).__name__)
+            log.warning("TikTok picture not loaded: %s", type(e).__name__)
             return None
 
     async def edit(self, guild: discord.Guild, state: dict) -> bool:

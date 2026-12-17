@@ -44,7 +44,7 @@ from cogs.welcome import Welcome
 from core import answer, ball_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, shop_art, social_art, stash_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
-from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_fans, read_room, read_videos, step
+from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, TikTok, read_avatar, read_fans, read_room, read_videos, step
 
 ON, OFF, UNKNOWN = {"tiktok": True}, {"tiktok": False}, {"tiktok": None}
 
@@ -203,7 +203,7 @@ def test_alert_uses_tiktok_details_and_closes_clean():
 def gift(sender=7, diamonds=1, count=1, msg=1, streaking=False, to=None):
     return NS(
         streaking=streaking, repeat_count=count, gift=NS(name="Rose", diamond_count=diamonds),
-        user=NS(id=sender, display_id=f"user{sender}"), to_user=NS(display_id=to) if to else None, common=NS(msg_id=msg),
+        user=NS(id=sender, display_id=f"user{sender}", avatar_thumb=NS(url_list=[f"https://tiktok.example/{sender}.webp"])), to_user=NS(display_id=to) if to else None, common=NS(msg_id=msg),
     )
 
 
@@ -319,14 +319,512 @@ def test_hype_goal_turns_on_double_coins_once():
     with_gifts(check)
 
 
-def test_recap_posts_once():
-    async def check(cog, db, channel, member):
-        await cog.on_gift(gift(diamonds=5, msg=1))
-        await cog.recap(5000)
-        await cog.recap(5000)
-        assert channel.send.call_count == 1
-        assert "user7" in channel.send.call_args.kwargs["embed"].description
-    with_gifts(check)
+# --- top gifters of the day ---
+NINE_PM = dt.datetime(2026, 12, 18, 2, tzinfo=dt.timezone.utc).timestamp()  # for him, so still the 17th
+HOUR = 3600
+
+
+class Streamer:
+    """His streams, the bot's checks and what's up in #announcements, on a clock that only moves when it's told to."""
+    def __init__(self, db):
+        self.db, self.now, self.live, self.began, self.sent, self.up, self.ids = db, NINE_PM, False, 0, [], {}, itertools.count(1000)
+        self.posts = itertools.count(1)
+        self.channel = MagicMock(id=5, send=self.send)
+        self.channel.name = "announcements"
+        self.channel.get_partial_message = lambda i: NS(delete=AsyncMock(side_effect=lambda: self.up.pop(i)))
+        self.members = {}
+        guild = MagicMock(text_channels=[self.channel], roles=[], get_member=self.members.get, get_channel={5: self.channel}.get, unavailable=False)
+        self.cogs = {"Live": NS(tiktok=NS(stream={}), last={}, avatar=AsyncMock(side_effect=ValueError), picture=AsyncMock(return_value=None)),
+                     "Health": NS(warn=AsyncMock())}
+        self.bot = NS(db=db, home=guild, get_cog=self.cogs.get)
+        self.start_bot()
+
+    def start_bot(self):
+        self.cog = Gifts(self.bot)
+        self.cog.join = AsyncMock()
+
+    async def send(self, text, **extra):
+        post = NS(id=next(self.posts), text=text, **extra)
+        self.sent.append(post)
+        self.up[post.id] = post
+        return post
+
+    async def check(self, hours=0.0, every=5 * 60):
+        """Let this much time go by, with the bot looking at TikTok and at its own list all along."""
+        until = self.now + hours * HOUR
+        while True:
+            action, state = step({**IDLE, **await self.db.get("live", IDLE)}, {"tiktok": self.live}, self.now, began=self.began if self.live else 0)
+            if action == "announce":
+                state.update(message=1, channel=2)
+            await self.db.set("live", state)
+            await self.cog.watch.coro(self.cog)
+            await self.cog.tops.coro(self.cog)
+            if self.now >= until:
+                return
+            self.now += every
+
+    async def stream(self, hours, *gifts):
+        """gifts: who and how many diamonds."""
+        self.live, self.began = True, self.now
+        await self.check()
+        for sender, diamonds in gifts:
+            await self.cog.on_gift(gift(sender, diamonds, msg=next(self.ids)))
+        await self.check(hours)
+        self.live = False
+
+
+def on_stream(test):
+    async def go():
+        db = await memory_db()
+        him = Streamer(db)
+        try:
+            with patch("time.time", lambda: him.now):
+                await test(him, db)
+        finally:
+            await db.close()  # or a failed test hangs
+    asyncio.run(go())
+
+
+def test_top_gifters_wait_until_he_is_really_done():
+    async def check(him, db):
+        await him.stream(2, (7, 10), (8, 500))
+        await him.check(.1)  # ended it on purpose, and on again a few minutes later
+        await him.stream(1, (7, 40))
+        await him.check(.75)  # and this time it counts as a new stream
+        await him.stream(3, (9, 100), (7, 1))  # past midnight
+        assert len({r["stream"] for r in await db.all("SELECT stream FROM gifts")}) == 2
+        await him.check(.9)
+        assert not him.sent
+        await him.check(.5)
+        [post] = him.sent
+        lines = post.text.split("\n")
+        assert lines[0] == f"**Top gifters of <t:{int(NINE_PM)}:D>**"
+        assert lines[1:4] == ["🥇 **@user8**: 500 💎", "🥈 **@user9**: 100 💎", "🥉 **@user7**: 51 💎"]
+        assert lines[4] == "-# 3 people gifted 651 diamonds. Thank you! 💜" and f"{651 * config.COINS_PER_DIAMOND:,} Q Coins are unclaimed" in lines[5]
+        assert post.file.filename == "gifters.jpg" and post.allowed_mentions.to_dict() == {"parse": []}
+        him.start_bot()  # a restart of the bot doesn't post it again
+        await him.check(8)
+        assert len(him.sent) == 1
+    on_stream(check)
+
+
+def test_coming_back_the_same_day_replaces_the_post():
+    async def check(him, db):
+        him.now += 12.5 * HOUR  # 9:30 in the morning, then in the afternoon and at night
+        await him.stream(1, (7, 10))
+        await him.check(4.5)
+        assert [p.text.count("10 💎") for p in him.up.values()] == [1]
+        await him.stream(1, (8, 30))
+        await him.check(5.5)
+        await him.stream(5, (7, 5))  # until after midnight
+        assert len(him.sent) == 2
+        await him.check(2)
+        [post] = him.up.values()  # the two earlier ones are gone
+        assert len(him.sent) == 3 and "**@user8**: 30" in post.text and "**@user7**: 15" in post.text
+        await him.check(16)
+        await him.stream(2, (9, 77))  # the next evening is a new day
+        await him.check(2)
+        assert len(him.up) == 2 and "user9**: 77" in him.sent[-1].text and "user8" not in him.sent[-1].text
+    on_stream(check)
+
+
+def test_coming_back_without_new_gifts_posts_nothing_new():
+    async def check(him, db):
+        await him.stream(1, (7, 10))
+        await him.check(1.5)
+        await him.stream(1)
+        await him.check(3)
+        assert len(him.sent) == 1 and len(him.up) == 1
+    on_stream(check)
+
+
+def test_no_gifts_no_post():
+    async def check(him, db):
+        await him.check(1)
+        await him.stream(2)
+        with patch.object(db, "top_gifters", AsyncMock(wraps=db.top_gifters)) as look:
+            await him.check(5)
+        assert not him.sent and look.call_count == 1  # once is enough, not every 20 seconds
+    on_stream(check)
+
+
+def test_a_day_that_ended_while_the_bot_was_off_is_still_posted():
+    async def check(him, db):
+        await him.stream(2, (7, 10))
+        await him.check(.5)
+        him.now += 8 * HOUR
+        him.start_bot()
+        await him.check()
+        assert len(him.sent) == 1 and "user7" in him.sent[0].text
+        him.now += 14 * HOUR
+        await him.stream(2, (8, 20))
+        await him.check(.5)
+        him.now += 14 * HOUR  # off again, and back when the next day's stream is already on
+        him.start_bot()
+        async def join(_):
+            await him.cog.on_gift(gift(9, 1, msg="right away"))
+        him.cog.join.side_effect = join
+        await him.stream(1, (9, 30))
+        assert len(him.sent) == 2 and "user8" in him.sent[1].text and "user9" not in him.sent[1].text
+        await him.check(.5)
+        him.now += 40 * HOUR  # nobody is waiting for this one anymore
+        await him.check(3)
+        assert len(him.sent) == 2
+    on_stream(check)
+
+
+def test_a_stream_that_never_stops_gets_a_post_a_day():
+    async def check(him, db):
+        for day in range(3):
+            for _ in range(6):
+                await him.stream(3.5, (day, 10))
+                await him.check(.5)
+        await him.check(2)
+        assert [p.text.count("user") for p in him.sent] == [1, 1, 1] and len(him.up) == 3
+    on_stream(check)
+
+
+def test_quick_restarts_still_get_a_post_a_day():
+    async def check(him, db):
+        for gap in (16 * 60, 90):  # seen off for a moment, or never
+            with patch("cogs.gifts.board_art.board", return_value=b"x") as draw:
+                for i in range(21):  # 3.5 hours each, for three days and more
+                    await him.stream(3.5, (i, 10))
+                    if gap > 60:
+                        await him.check(gap / HOUR)
+                    him.live, him.began = True, him.now + gap  # with a new start time from TikTok, like a new room has
+                him.live = False
+                await him.check(2)
+            days = [len(c.args[0]) for c in draw.call_args_list]
+            assert len(days) == len(him.up) == 4 and sum(days) == 21 and max(days) <= 7  # each stream once, never over a day
+            him.sent.clear(), him.up.clear()
+            him.now += 30 * HOUR
+            await db.run("DELETE FROM gifts")
+    on_stream(check)
+
+
+def test_slow_post_never_keeps_the_bot_out_of_the_live():
+    async def check(him, db):
+        stuck = asyncio.Event()
+
+        async def send(text, **extra):
+            await stuck.wait()  # Discord hangs
+        him.channel.send = send
+        await him.stream(1, (7, 10))
+        await him.check(.5)
+        him.now += HOUR
+        posting = asyncio.create_task(him.cog.tops.coro(him.cog))
+        await asyncio.sleep(.05)
+        assert not posting.done()
+        him.live, him.began = True, him.now
+        him.cog.join.reset_mock()
+        _, state = step({**IDLE, **await db.get("live", IDLE)}, ON, him.now, began=him.now)
+        await db.set("live", state)
+        await him.cog.watch.coro(him.cog)
+        him.cog.join.assert_called_once()
+        stuck.set()
+        await posting
+    on_stream(check)
+
+
+def test_earlier_post_that_wont_delete_is_tried_again():
+    async def check(him, db):
+        await him.stream(1, (7, 10))
+        await him.check(1.5)
+        fails = iter([aiohttp.ServerDisconnectedError(), discord.DiscordServerError(MagicMock(status=503, reason="x"), "x")])
+        delete = AsyncMock(side_effect=lambda: (_ for _ in ()).throw(next(fails)) if fails.__length_hint__() else him.up.pop(1))
+        get = him.channel.get_partial_message
+        him.channel.get_partial_message = lambda i: NS(delete=delete) if i == 1 else get(i)
+        await him.stream(1, (8, 20))
+        await him.check(1.05, every=60)
+        assert list(him.up) == [1, 2] and (await db.get("recap"))["old"] == [[5, 1]]
+        await him.check(.05, every=60)
+        assert list(him.up) == [2] and (await db.get("recap"))["old"] == []
+        him.channel.get_partial_message = lambda i: NS(delete=AsyncMock(side_effect=discord.NotFound(MagicMock(status=404, reason="x"), "x")))
+        await him.stream(1, (9, 30))
+        await him.check(2)
+        assert (await db.get("recap"))["old"] == []  # deleted by hand already
+        him.channel.get_partial_message = lambda i: NS(delete=AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403, reason="x"), "x")))
+        await him.stream(1, (10, 40))
+        await him.check(2)
+        assert (await db.get("recap"))["old"] == []  # it never will be, so it isn't tried every 20 seconds
+    on_stream(check)
+
+
+def test_earlier_post_waits_while_discord_reconnects():
+    async def check(him, db):
+        await db.set("recap", {"day": 1, "ended": 0, "total": 0, "channel": None, "post": None, "old": [[5, 77]]})
+        him.up[77] = "left over"
+        him.bot.home.unavailable, him.bot.home.get_channel = True, lambda _: None
+        await him.cog.tops.coro(him.cog)
+        assert (await db.get("recap"))["old"] == [[5, 77]]
+        him.bot.home.unavailable, him.bot.home.get_channel = False, {5: him.channel}.get
+        await him.cog.tops.coro(him.cog)
+        assert (await db.get("recap"))["old"] == [] and 77 not in him.up
+        await him.stream(1, (7, 10))
+        await him.check(.5)
+        him.now += 9 * HOUR  # the bot didn't look in between, and now it's the morning
+        him.bot.home.unavailable = True  # just when the next day starts
+        await him.stream(1, (8, 20))
+        him.bot.home.unavailable = False
+        await him.check(.1)
+        assert len(him.sent) == 1 and "user7" in him.sent[0].text and "user8" not in him.sent[0].text
+    on_stream(check)
+
+
+def test_gifts_right_after_a_new_day_starts_are_on_a_post():
+    async def check(him, db):
+        await him.stream(1, (7, 10))
+        state = await db.get("live")
+        him.now = state["day"] + 24.5 * HOUR
+        state["seen"] = him.now - 60  # he stayed on all along, restarting so fast no check saw it
+        _, state = step(state, ON, him.now, began=him.now - 120)
+        assert state["day"] == him.now - 120
+        await db.set("live", state)
+        await him.cog.tops.coro(him.cog)  # before the loop that joins has seen the new stream
+        assert not him.sent
+        await him.cog.on_gift(gift(8, 500, msg="in between"))  # still under the old stream
+        await him.cog.watch.coro(him.cog)
+        await him.cog.tops.coro(him.cog)
+        assert len(him.sent) == 1 and "user8**: 500" in him.sent[0].text
+    on_stream(check)
+
+
+def test_earlier_post_still_goes_after_the_next_day_started():
+    async def check(him, db):
+        await him.stream(1, (7, 10))
+        await him.check(1.5)
+        await db.set("recap", {**await db.get("recap"), "old": [[5, 77]]})  # one that couldn't be deleted yet
+        him.up[77] = "left over"
+        him.channel.get_partial_message = lambda i: NS(delete=AsyncMock(side_effect=discord.HTTPException(MagicMock(status=500), "x")))
+        him.now += 20 * HOUR
+        await him.stream(1, (8, 5))  # the next day
+        assert (await db.get("recap"))["old"] == [[5, 77]] and (await db.get("recap"))["day"] == int(him.began)
+        him.channel.get_partial_message = lambda i: NS(delete=AsyncMock(side_effect=lambda: him.up.pop(i)))
+        await him.check()
+        assert 77 not in him.up and (await db.get("recap"))["old"] == []
+    on_stream(check)
+
+
+def test_golive_while_tiktok_cant_be_checked_is_a_new_day():
+    async def go():
+        db = await memory_db()
+        channel = MagicMock(id=5, send=AsyncMock(return_value=NS(id=9)))
+        channel.name = "live-now"
+        cog = Live(NS(db=db, home=MagicMock(text_channels=[channel], roles=[])))
+        now = NINE_PM + 18 * HOUR  # 3 PM for him, the day after
+        yesterday = now - 17 * HOUR
+        cog.tiktok, cog.twitch, cog.cover = NS(stream={"started": yesterday, "title": "old"}), NS(stream={}), AsyncMock(return_value=None)
+        await db.set("live", {**IDLE, "started": yesterday, "day": yesterday, "ended": yesterday + 2 * HOUR, "seen": yesterday + 2 * HOUR})
+        cog.last = {"tiktok": None}  # the last check failed, so what it knows is from yesterday
+        with patch("time.time", lambda: now):
+            assert await cog.apply({"tiktok": True}, manual=True) == "announce"
+        state = await db.get("live")
+        assert state["day"] == state["started"] == now
+        await db.close()
+    asyncio.run(go())
+
+
+def test_bot_that_was_off_counts_the_break_from_when_he_was_last_seen():
+    async def check(him, db):
+        await him.stream(3, (7, 10))
+        him.now += 4.5 * HOUR  # he stopped while the bot was off
+        him.start_bot()
+        await him.check(.5)
+        him.now += 3 * HOUR  # 8 AM for him: under four hours after the bot was back, but eight after he stopped, and a new day
+        await him.stream(1, (8, 50))
+        await him.check(2)
+        assert len(him.up) == 2 and "user8" not in him.sent[0].text and "user7" not in him.sent[1].text
+    on_stream(check)
+
+
+def test_first_start_with_this_update_posts_nothing_old():
+    async def check(him, db):
+        old = {k: v for k, v in IDLE.items() if k != "day"}
+        await db.set("live", {**old, "started": NINE_PM - 30 * HOUR, "ended": NINE_PM - 28 * HOUR})
+        await db.set("recap", int(NINE_PM - 30 * HOUR))  # what it was before
+        await db.add_gift("a", int(NINE_PM - 30 * HOUR), "7", "user7", "Rose", 1, 1)
+        await him.check(1)
+        assert not him.sent
+        await him.stream(1, (8, 5))
+        await him.check(2)
+        assert len(him.sent) == 1 and "user7" not in him.sent[0].text
+        _, state = step({**old, "started": 1000, "ended": 5000}, ON, 9000)  # the update came in the middle of a day
+        assert state["day"] == 1000 and state["started"] == 9000
+    on_stream(check)
+
+
+def test_golive_before_tiktok_knows_keeps_every_gift_of_the_day():
+    async def check(him, db):
+        _, state = step(IDLE, ON, NINE_PM, manual=True)
+        await db.set("live", {**state, "message": 1})
+        await him.check()
+        await him.cog.on_gift(gift(7, 10, msg="a"))
+        _, state = step({**state, "active": False, "message": None, "ended": NINE_PM + 60}, ON, NINE_PM + 120, began=NINE_PM - 30)
+        assert state["day"] == NINE_PM and int(state["started"]) >= int(state["day"])
+    on_stream(check)
+
+
+def test_top_gifters_survive_discord_trouble():
+    async def check(him, db):
+        down = discord.DiscordServerError(MagicMock(status=503, reason="down"), "down")
+        real, tries = him.channel.send, []
+
+        async def send(text, **extra):
+            tries.append(extra["nonce"])
+            assert extra["file"].fp.read(3) == b"\xff\xd8\xff"  # the whole picture, also the second time
+            if len(tries) < 3:
+                raise (down, aiohttp.ClientOSError())[len(tries) - 1]
+            return await real(text, **extra)
+        him.channel.send = send
+        with patch("cogs.gifts.SEND_AGAIN", (.001, .001, .001)):
+            await him.stream(1, (7, 10))
+            await him.check(2)
+        assert len(him.sent) == 1 and len(set(tries)) == 1 and len(tries) == 3  # Discord posts the same nonce once
+        him.channel.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403, reason="no"), "no"))
+        him.now += 20 * HOUR
+        await him.stream(1, (7, 10))
+        await him.check(3)
+        assert him.channel.send.call_count == 1  # asking again wouldn't help
+    on_stream(check)
+
+
+def test_top_gifters_without_a_picture_lists_everyone_shown():
+    async def check(him, db):
+        with patch("cogs.gifts.board_art.board", side_effect=OSError("broken")):
+            await him.stream(1, *((i, 100 - i) for i in range(1, 15)))
+            await him.check(2)
+        [post] = him.sent
+        assert post.file is discord.utils.MISSING and post.text.count("💎") == 11 and "**11.** **@user11**: 89" in post.text
+        assert "14 people" in post.text
+    on_stream(check)
+
+
+def test_linked_gifters_are_mentioned_and_those_who_left_are_not():
+    async def check(him, db):
+        him.members[1] = member = MagicMock(id=1, display_name="Kay", roles=[])
+        him.cogs["Economy"] = NS(photo=AsyncMock(return_value=b"discord"))
+        await db.use_link_code(await db.new_link_code(1), "7", "user7")
+        await db.use_link_code(await db.new_link_code(2), "8", "user8")
+        await him.stream(1, (7, 10), (8, 5), (9, 1))
+        with patch("cogs.gifts.board_art.board", return_value=b"x") as draw:
+            await him.check(2)
+        text = him.sent[0].text
+        assert "🥇 <@1>: 10" in text and "🥈 **@user8**: 5" in text and "<@2>" not in text
+        assert f"-# {config.COINS_PER_DIAMOND} Q Coins are unclaimed" in text  # only user9's, the other two got theirs
+        people = draw.call_args.args[0]
+        assert [p["name"] for p in people] == ["Kay", "user8", "user9"] and people[0]["avatar"] == b"discord"
+        assert him.cogs["Economy"].photo.call_args.args == (member,)
+    on_stream(check)
+
+
+def test_gifter_pictures_come_from_their_page_or_the_gift():
+    def png(color):
+        out = io.BytesIO()
+        Image.new("RGB", (300, 300), color).save(out, "PNG")
+        return out.getvalue()
+
+    async def check(him, db):
+        live, pictures = him.cogs["Live"], {"https://big/7": png("red"), "small7": png("blue"), "small8": png("blue"), "https://big/9": b"broken", "small9": png("green")}
+        live.picture = AsyncMock(side_effect=pictures.get)
+        top = [{"member": None, "handle": f"u{i}", "tiktok_id": str(i), "photo": f"small{i}"} for i in (7, 8, 9)] + [
+            {"member": None, "handle": "u10", "tiktok_id": "10", "photo": None}]
+
+        async def avatar(handle, tiktok_id):
+            if tiktok_id == "8":
+                raise ValueError("private")
+            return f"https://big/{tiktok_id}"
+        live.avatar = AsyncMock(side_effect=avatar)
+        faces = [Image.open(io.BytesIO(f)).convert("RGB") for f in await him.cog.faces(top)]
+        assert [f.getpixel((99, 99)) for f in faces[:3]] == [(255, 0, 0), (0, 0, 255), (0, 128, 0)] and faces[0].size == (256, 256)
+        assert faces[3].size == Image.open(config.ROOT / "assets" / "games" / "diamond.png").size
+        live.avatar = AsyncMock(side_effect=aiohttp.ClientResponseError(MagicMock(), (), status=403))
+        faces = [Image.open(io.BytesIO(f)).convert("RGB") for f in await him.cog.faces(top)]
+        assert [f.getpixel((99, 99)) for f in faces[:3]] == [(0, 0, 255), (0, 0, 255), (0, 128, 0)]
+        assert live.avatar.call_count == 1  # TikTok said no, so the rest isn't asked for
+    on_stream(check)
+
+
+def test_reads_a_profile_picture_only_from_the_right_person():
+    page = '<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__" type="application/json">' + json.dumps({"__DEFAULT_SCOPE__": {
+        "webapp.user-detail": {"userInfo": {"user": {"id": "77", "avatarMedium": "https://example.com/a.jpeg?x=1&y=2"}}}}}) + "</script>"
+    assert read_avatar(page, "77") == "https://example.com/a.jpeg?x=1&y=2"
+    with pytest.raises(ValueError):
+        read_avatar(page, "78")
+    with pytest.raises(Exception):
+        read_avatar("<html>Verify you're human</html>", "77")
+
+
+def test_top_gifters_use_the_newest_name_and_the_right_days():
+    async def check(him, db):
+        for key, stream, who, handle, diamonds in (("a", 10, "7", "old", 5), ("b", 20, "7", "new", 5), ("c", 20, "8", "x", 10), ("d", 30, "9", "y", 99)):
+            him.now += 1
+            await db.add_gift(key, stream, who, handle, "Rose", 1, diamonds, f"photo-{handle}")
+        rows = await db.top_gifters(10, 30)
+        assert [(r["handle"], r["d"], r["photo"], r["waiting"]) for r in rows] == [("new", 10, "photo-new", 10), ("x", 10, "photo-x", 10)]
+        assert [r["handle"] for r in await db.top_gifters()] == ["y", "new", "x"]
+        assert [r["handle"] for r in await db.top_gifters(limit=2)] == ["y", "new"]
+        assert not await db.add_gift("a", 10, "7", "old", "Rose", 1, 5)
+    on_stream(check)
+
+
+def test_restarted_stream_is_joined_again():
+    async def check(him, db):
+        live = him.cogs["Live"]
+        live.last, live.tiktok.stream = {"tiktok": True}, {"room": "111"}
+        await him.stream(.1)
+        him.cog.join.assert_called_with("111")
+        him.cog.client = old = MagicMock(connected=True, room_id=111, disconnect=AsyncMock(), web=NS(close=AsyncMock()))
+        him.cog.join.reset_mock()
+        him.live = True
+        await him.check(.1)
+        him.cog.join.assert_not_called()
+        live.tiktok.stream = {"room": "222"}  # the old room can stay open, but the gifts are in the new one
+        him.cog.fails, him.cog.retry_at = 4, him.now + 600
+        await him.check()
+        him.cog.join.assert_called_once_with("222")
+        old.disconnect.assert_awaited_once_with()
+        old.web.close.assert_awaited_once_with()
+        live.last = {"tiktok": None}  # a check that failed says nothing about the room
+        him.cog.client = MagicMock(connected=True, room_id=222)
+        await him.check(.1)
+        assert him.cog.client and him.cog.join.call_count == 1
+        him.cog.client = None  # and when it's an old room, he's found by his name
+        await him.check()
+        him.cog.join.assert_called_with("")
+        live.last, him.cog.room = {"tiktok": True}, ""  # joined by name, and the check that comes in says it's the same room
+        him.cog.client = MagicMock(connected=True, room_id=222)
+        await him.check()
+        assert him.cog.client and him.cog.join.call_count == 2 and him.cog.room == "222"
+    on_stream(check)
+
+
+def test_room_is_read_along_with_the_live_check():
+    async def go():
+        tiktok = TikTok("x")
+        for user, room in (({"roomId": "987"}, "987"), ({}, ""), (None, "")):  # without it the alert still has to work
+            with patch("core.live.FetchRoomIdAPIRoute.fetch_user_room_data", AsyncMock(return_value={"data": {"liveRoom": ROOM, "user": user}})):
+                assert await tiktok.is_live() is True and tiktok.stream["room"] == room
+        with patch("core.live.FetchRoomIdAPIRoute.fetch_user_room_data", AsyncMock(return_value={"data": {"liveRoom": {"status": 4}}})):
+            assert await tiktok.is_live() is False and tiktok.stream == {}
+    asyncio.run(go())
+
+
+def test_gifters_command_shows_the_whole_day():
+    async def check(him, db):
+        await him.stream(1, (7, 10))
+        await him.check(1)
+        await him.stream(1, (8, 5), (7, 1))
+        ctx = NS(send=AsyncMock())
+        await him.cog.gifters.callback(him.cog, ctx, "stream")
+        assert ctx.send.call_args.kwargs["embed"].description == "**1.** **@user7**: 11 💎\n**2.** **@user8**: 5 💎"
+        him.now += 30 * HOUR
+        await him.stream(1, (9, 1))
+        await him.cog.gifters.callback(him.cog, ctx, "stream")
+        assert "user9" in ctx.send.call_args.kwargs["embed"].description and "user7" not in ctx.send.call_args.kwargs["embed"].description
+        await him.cog.gifters.callback(him.cog, ctx, "all")
+        assert ctx.send.call_args.kwargs["embed"].description.count("user") == 3
+    on_stream(check)
 
 
 # --- coins ---
@@ -941,24 +1439,6 @@ def test_cover_is_downloaded_whole():
             cog.http = NS(get=lambda _: http.get(server.make_url("/a.jpg")))
             file = await cog.cover("https://example.com/a.jpg")
             assert file.fp.read() == picture
-    asyncio.run(go())
-
-
-def test_recap_waits_until_the_stream_cannot_resume():
-    async def go():
-        db = await memory_db()
-        cog = Gifts(NS(db=db, home=None))
-        cog.recap = AsyncMock()
-        await db.set("live", {**IDLE, "started": 100, "ended": time.time() - 60})
-        await cog.watch.coro(cog)
-        cog.recap.assert_not_called()
-        await db.set("live", {**IDLE, "started": 100, "ended": time.time() - RESUME_WINDOW - 5})
-        await cog.watch.coro(cog)
-        cog.recap.assert_called_once_with(100)
-        cog.stream = 100
-        await cog.watch.coro(cog)
-        assert cog.stream == 0  # or the next TikTok stream would post this recap again
-        await db.close()
     asyncio.run(go())
 
 

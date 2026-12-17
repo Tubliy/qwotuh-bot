@@ -20,9 +20,18 @@ MISSES_TO_END = 3  # offline answers in a row before a stream counts as over
 RESUME_WINDOW = 20 * 60  # back within this long = same stream, no second ping
 MAX_BLIND = 6 * 3600  # an unconfirmed stream is closed after this long
 MAX_BLIND_MANUAL = 2 * 3600  # /golive may start a new post over one unconfirmed this long
+BREAK = 4 * 3600  # back within this long = still the same day, also when it goes on past midnight
+MORNING = 11 * 3600  # 6 AM for him, in UTC. A stream before it belongs to the night before
 
 IDLE = {"active": False, "platforms": [], "message": None, "channel": None, "started": 0, "ended": 0, "misses": 0,
-        "seen": 0, "manual": False, "peak": 0, "title": ""}
+        "seen": 0, "manual": False, "peak": 0, "title": "", "day": 0}
+
+
+def same_day(day: float, started: float, ended: float) -> bool:
+    """He sometimes ends a stream on purpose and starts another. day is when that day's first one began, ended is when he was last on."""
+    return started - day < 86400 and (
+        started - ended < BREAK or (started - MORNING) // 86400 == (day - MORNING) // 86400
+    )
 
 
 def step(
@@ -44,16 +53,26 @@ def step(
             return "end", state
 
     if live:
+        last = state["seen"] or state["ended"]  # when he was last seen live. Later than his end if the bot was off in between
         state.update(misses=0, seen=now)
         if not manual:
             state["manual"] = False
         if not state["active"]:
             resumed = bool(state["message"]) and now - state["ended"] < RESUME_WINDOW
             if not resumed:
-                state.update(platforms=[], message=None, channel=None, started=now, peak=0, title="")
+                started = began if began and now - 86400 < began < now else now  # when it really began, not when it was noticed
+                day = state["day"] or state["started"]
+                if day and same_day(day, started, min(last, state["ended"])):
+                    started = max(started, day)  # /golive can be a bit later than the start TikTok gives
+                else:
+                    day = started
+                state.update(platforms=[], message=None, channel=None, started=started, peak=0, title="", day=day)
             state.update(active=True, manual=manual)
             state["platforms"] = sorted({*state["platforms"], *live})
             return ("resume" if resumed else "announce"), state
+        if began - state["started"] > 60 and began < now and now - (state["day"] or state["started"]) >= 86400:
+            # Quick restarts never end a stream, but a day still has to end. TikTok's start time says when he restarted
+            state.update(started=began, day=began, ended=began, peak=0)
         if new := set(live) - set(state["platforms"]):
             state["platforms"] = sorted({*state["platforms"], *new})
             return "update", state
@@ -85,6 +104,17 @@ def read_room(room: dict) -> tuple[bool | None, dict]:
     }
 
 
+AVATAR_PAGE = re.compile(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', re.S)
+
+
+def read_avatar(html: str, tiktok_id: str) -> str:
+    """Someone's public TikTok page -> a link to their profile picture. Raises if it isn't there, or if it's someone else's page."""
+    user = json.loads(AVATAR_PAGE.search(html)[1])["__DEFAULT_SCOPE__"]["webapp.user-detail"]["userInfo"]["user"]
+    if str(user["id"]) != tiktok_id:
+        raise ValueError("this name belongs to someone else now")
+    return user["avatarMedium"]
+
+
 VIDEO_PAGE = re.compile(r'<script id="__FRONTITY_CONNECT_STATE__"[^>]*>(.*?)</script>', re.S)
 
 
@@ -112,12 +142,14 @@ class TikTok:
     def __init__(self, user: str):
         self.user = user
         self.client = TikTokLiveClient(unique_id=f"@{user}")
-        self.stream: dict = {}  # title, cover, viewers and start time, while live
+        self.stream: dict = {}  # title, cover, viewers, start time and room, while live
 
     async def is_live(self) -> bool | None:
         try:
             data = await FetchRoomIdAPIRoute.fetch_user_room_data(self.client.web, self.user)
             on, self.stream = read_room(data["data"]["liveRoom"])
+            if on:
+                self.stream["room"] = str((data["data"].get("user") or {}).get("roomId") or "")  # every stream has its own
         except Exception as e:  # TikTok has no official API; any failure means "unknown"
             log.warning("TikTok check failed: %s: %s", type(e).__name__, e)
             return None

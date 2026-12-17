@@ -157,7 +157,7 @@ class Economy(commands.Cog):
             "place": i + 1, "name": cards.printable(ranked[i][0].display_name, ranked[i][0].name), "avatar": avatar,
             "value": f"Level {level_for(ranked[i][1])}" if by == "xp" else f"{ranked[i][1]:,}", "me": i == mine,
         } for i, avatar in zip(spots, photos)]
-        picture = await drawing.draw(partial(board_art.board, people, by != "xp"))
+        picture = await drawing.draw(partial(board_art.board, people, "" if by == "xp" else board_art.COIN))
         return {"content": line, "view": Board(by), "file": discord.File(io.BytesIO(picture), "leaderboard.jpg")}
 
     @commands.hybrid_command()
