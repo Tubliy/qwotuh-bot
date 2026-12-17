@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands, tasks
 
 from core import config, lookup
-from core.live import IDLE, TikTok, Twitch, read_videos, step
+from core.live import IDLE, TikTok, Twitch, read_fans, read_videos, step
 
 log = logging.getLogger("live")
 URLS = {
@@ -42,6 +42,7 @@ class Live(commands.Cog):
         self.unsaved: dict | None = None  # what's true but couldn't be saved. Without it a full disk means a ping a minute
         self.checked, self.blind = 0.0, 0  # last TikTok check that worked, and failures since
         self.video_fails = 0
+        self.fans: dict = {}  # followers and likes on TikTok, for /socials
 
     async def cog_load(self):
         self.http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
@@ -91,13 +92,18 @@ class Live(commands.Cog):
                 f"https://www.tiktok.com/embed/@{config.TIKTOK_USER}", headers={"User-Agent": "Mozilla/5.0 (compatible; discord-bot)"}
             ) as r:
                 r.raise_for_status()
-                found = read_videos(await r.text())
+                page = await r.text()
+            found = read_videos(page)
         except Exception as e:
             self.video_fails += 1
             if self.video_fails == VIDEO_FAILS:  # an error, so the owner hears about it
                 log.error("I can't see new TikTok videos any more, so they aren't being posted: %s: %s", type(e).__name__, e)
             return log.warning("New videos not checked: %s: %s", type(e).__name__, e)
         self.video_fails = 0
+        try:
+            self.fans = read_fans(page)
+        except Exception as e:  # only for show, so the last numbers stay
+            log.warning("Followers not read: %s: %s", type(e).__name__, e)
         try:
             await self.new_videos(found)
         except Exception:

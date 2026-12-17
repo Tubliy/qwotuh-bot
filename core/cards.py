@@ -1,4 +1,4 @@
-"""Welcome and rank pictures. Drawing is slow, so call these through asyncio.to_thread."""
+"""Welcome and rank pictures. Drawing is slow, so call these through core.drawing."""
 import io
 from functools import lru_cache
 

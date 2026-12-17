@@ -3,13 +3,14 @@ import io
 import logging
 import time
 from datetime import timedelta
+from functools import partial
 
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
 from cogs.moderation import parse_duration
-from core import config, lookup
+from core import config, drawing, lookup, social_art
 
 log = logging.getLogger("utility")
 PINGS = [app_commands.Choice(name=n, value=n) for n in ("Nobody", "Event Pings", "Clip Pings", "Live Pings", "Everyone")]
@@ -97,6 +98,9 @@ class Utility(commands.Cog):
     @commands.hybrid_command()
     async def socials(self, ctx):
         """Where to find qwotuh."""
+        await ctx.defer()
+        cog = self.bot.get_cog("Live")
+        picture = await drawing.draw(partial(social_art.socials, cog.fans, [name for name, on in cog.last.items() if on]))
         view = discord.ui.View()
         for label, url in (
             ("TikTok", f"https://www.tiktok.com/@{config.TIKTOK_USER}"),
@@ -105,7 +109,7 @@ class Utility(commands.Cog):
             ("All links", "https://linktr.ee/qwotuh"),
         ):
             view.add_item(discord.ui.Button(label=label, url=url))
-        await ctx.send("Follow qwotuh:", view=view)
+        await ctx.send(file=discord.File(picture, "socials.png"), view=view)
 
     @commands.hybrid_command()
     async def userinfo(self, ctx, member: discord.Member = None):

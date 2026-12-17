@@ -11,7 +11,7 @@ from core.db import Database
 
 COGS = (
     "health", "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "games", "shop",
-    "giveaways", "community", "voice", "utility", "fun",
+    "drops", "heists", "giveaways", "community", "voice", "utility", "fun",
 )
 log = logging.getLogger("bot")
 

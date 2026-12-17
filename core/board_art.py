@@ -1,4 +1,4 @@
-"""The leaderboard as a picture: three big cards, then two columns. Drawing is slow, so call it through asyncio.to_thread."""
+"""The leaderboard as a picture: three big cards, then two columns. Drawing is slow, so call it through core.drawing."""
 import io
 from functools import lru_cache
 

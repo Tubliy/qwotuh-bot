@@ -9,14 +9,15 @@ import discord
 from discord import app_commands, ui
 from discord.ext import commands
 
-from cogs.games import NOT_ENOUGH
+from cogs.games import NOT_ENOUGH, stage
 from cogs.shop import theirs
-from core import board_art, cards, config, lookup
+from core import board_art, cards, config, drawing, lookup, stash_art
 
 EARN, EARN_EVERY = 100, 60  # coins, and the seconds in between
 DAILY = (1000, 2000, 2500, 3000, 3500, 4000, 5000, 6000)
 
 LEVEL_ROLES = (5, 10, 25, 50)
+QCOIN = config.ROOT / "assets" / "roles" / "qcoin.png"  # for people whose profile picture can't be loaded
 
 
 def level_for(xp: int) -> int:
@@ -98,15 +99,22 @@ class Economy(commands.Cog):
                 await member.add_roles(*new, reason=f"Level {level}")
 
     @commands.hybrid_command()
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def coins(self, ctx, member: discord.Member = None):
-        """See a Q Coin balance."""
+        """See a Q Coin balance, and what it's kept in."""
+        await ctx.defer()
         member = member or ctx.author
         data = await self.bot.db.user(member.id)
-        embed = discord.Embed(description=f"**{data['total']:,}** {config.COIN}", color=config.AMBER)
-        if data["gifted"]:
-            embed.set_footer(text=f"{data['gifted']:,} came from TikTok gifts. Those are for the shop only.")
-        embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
-        await ctx.send(embed=embed)
+        total, (_, photo) = data["total"], await self.photo(member)
+        if not total:
+            line = "Chat, use /daily or grab a drop to fill it"
+        else:
+            place = next((i for i, (m, _) in enumerate(await self.ranking(ctx.guild, "coins"), 1) if m.id == member.id), None)
+            line = f"#{place:,} on the leaderboard" if place else "Spend them in the /shop"
+        gifts = f". {data['gifted']:,} of them came from TikTok gifts, and those are for the shop only." if data["gifted"] else ""
+        what = photo or QCOIN.read_bytes(), cards.printable(member.display_name, member.name), total, line
+        await self.bot.get_cog("Games").reveal(
+            stage(ctx.send), partial(stash_art.count, *what), partial(stash_art.counted, *what), f"**{total:,}** {config.COIN}{gifts}")
 
     async def ranking(self, guild: discord.Guild, by: str) -> list[tuple[discord.Member, int]]:
         """Best first. Admins aren't in it, because they can give themselves coins with /qset."""
@@ -135,12 +143,12 @@ class Economy(commands.Cog):
             return {"content": "Nobody yet.", "view": Board(by)}
         photos = await asyncio.gather(*(self.photo(ranked[i][0]) for i in spots))
         self.faces = {url: photo for url, photo in photos if photo}
-        coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+        coin = QCOIN.read_bytes()
         people = [{
             "place": i + 1, "name": cards.printable(ranked[i][0].display_name, ranked[i][0].name), "avatar": avatar or coin,
             "value": f"Level {level_for(ranked[i][1])}" if by == "xp" else f"{ranked[i][1]:,}", "me": i == mine,
         } for i, (_, avatar) in zip(spots, photos)]
-        picture = await self.bot.get_cog("Games").draw(partial(board_art.board, people, by != "xp"))
+        picture = await drawing.draw(partial(board_art.board, people, by != "xp"))
         return {"content": line, "view": Board(by), "file": discord.File(picture, "leaderboard.png")}
 
     @commands.hybrid_command()
@@ -154,9 +162,9 @@ class Economy(commands.Cog):
         level = level_for(xp)
         have, need = xp - xp_for(level), xp_for(level + 1) - xp_for(level)
         avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-        picture = await asyncio.to_thread(
+        picture = await drawing.draw(partial(
             cards.rank, avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["total"],
-        )
+        ))
         await ctx.send(file=discord.File(picture, "rank.png"))
 
     @commands.hybrid_command()

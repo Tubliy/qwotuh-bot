@@ -101,6 +101,13 @@ def read_videos(html: str) -> list[dict]:
     return sorted(videos, key=lambda v: v["id"], reverse=True)
 
 
+def read_fans(html: str) -> dict:
+    """The same page -> his followers and likes."""
+    pages = json.loads(VIDEO_PAGE.search(html)[1])["source"]["data"].values()
+    info = next(p["userInfo"] for p in pages if isinstance(p, dict) and "userInfo" in p)
+    return {"followers": int(info["followerCount"]), "likes": int(info["heartCount"])}
+
+
 class TikTok:
     def __init__(self, user: str):
         self.user = user

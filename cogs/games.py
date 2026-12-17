@@ -4,12 +4,14 @@ import io
 import logging
 import random
 import time
+from contextlib import suppress
 from functools import partial
 
+import aiohttp
 import discord
 from discord.ext import commands
 
-from core import cards, config, game_art
+from core import cards, config, drawing, duel_art, game_art
 
 log = logging.getLogger("games")
 NOT_ENOUGH = "You don't have that many earned coins. Coins from TikTok gifts only work in the shop."
@@ -32,7 +34,7 @@ def box_odds() -> str:
 
 
 def stage(send):
-    """Posts with `send` the first time, then keeps changing that post."""
+    """Posts with `send` the first time, then keeps changing that post. Returns it."""
     sent = None
 
     async def show(**what):
@@ -42,6 +44,7 @@ def stage(send):
         else:
             what["files"] = what.pop("attachments")
             sent = await send(**{name: value for name, value in what.items() if value is not None})
+        return sent
     return show
 
 
@@ -119,10 +122,13 @@ class Duel(discord.ui.View):
             return await show(content=f"{rival.mention} can't cover the bet.", view=None)
         won = random.randrange(2)
         await db.earn(self.players[won].id, coins=self.amount * 2)
+        says = f"⚔️ {host.mention} against {rival.mention}, for **{self.amount * 2:,}** {config.COIN}"
+        with suppress(discord.HTTPException, aiohttp.ClientError, OSError):  # they're paid, so the result has to come
+            await show(content=says, view=None)
         await self.games.reveal(
-            show, partial(game_art.fight, self.faces, self.names, self.line, won),
-            partial(game_art.fought, self.faces[won], self.names[won], self.amount * 2),
-            f"⚔️ {self.players[won].mention} won the duel and **{self.amount * 2:,}** {config.COIN}",
+            show, partial(duel_art.fight, self.faces, self.names, self.amount * 2, won),
+            partial(duel_art.fought, self.faces, self.names, self.amount * 2, won),
+            f"⚔️ {self.players[won].mention} won the duel and **{self.amount * 2:,}** {config.COIN}", says=says,
         )
 
     @discord.ui.button(label="Decline", style=discord.ButtonStyle.secondary)
@@ -136,27 +142,30 @@ class Games(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
-        self.drawing = asyncio.Lock()  # one picture at a time, because small hosts have little memory
 
-    async def draw(self, picture):
-        async with self.drawing:
-            return await asyncio.to_thread(picture)
-
-    async def reveal(self, show, moving, still, text: str, again: dict | None = None, player=None) -> None:
-        """Play the animation once, then swap it for the result."""
-        gif, seconds = await self.draw(moving)
+    async def reveal(
+        self, show, moving, still, text: str, again: dict | None = None, player=None, says: str | None = None,
+    ) -> bool:
+        """Play the animation once, then swap it for the result. `says` is the text until then. False if the post is gone."""
         try:
-            await show(content=None, attachments=[discord.File(io.BytesIO(gif), "game.gif")], view=None)
+            gif, seconds = await drawing.draw(moving)
+            await show(content=says, attachments=[discord.File(io.BytesIO(gif), "game.gif")], view=None)
             start = time.monotonic()
-            picture = await self.draw(still)
+            picture = await drawing.draw(still)
             await asyncio.sleep(max(0, seconds - (time.monotonic() - start)))
-        except discord.HTTPException as e:
-            log.warning("Animation not shown: %s", e)
-            picture = await self.draw(still)
+        except Exception:  # whatever it was, coins may have moved, so the result has to come
+            log.warning("Animation not shown", exc_info=True)
+            picture = await drawing.draw(still)
         view = Again(player, again) if again else None
         if view:
             view.change = show
-        await show(content=text, attachments=[discord.File(picture, "result.png")], view=view)
+        try:
+            await show(content=text, attachments=[discord.File(picture, "result.png")], view=view)
+        except discord.NotFound:  # a mod deleted it
+            return False
+        except (aiohttp.ClientError, OSError):  # the connection dropped, so once more
+            await show(content=text, attachments=[discord.File(io.BytesIO(picture.getvalue()), "result.png")], view=view)
+        return True
 
     async def line(self, user_id: int) -> str:
         return f"Balance: {await self.bot.db.coins(user_id):,}"
@@ -240,7 +249,7 @@ class Games(commands.Cog):
         await ctx.defer()
         faces = [await p.display_avatar.replace(size=256, static_format="png").read() for p in (ctx.author, member)]
         view = Duel(self, ctx.author, member, amount, faces)
-        picture = await self.draw(partial(game_art.challenge, faces, view.names, view.line))
+        picture = await drawing.draw(partial(duel_art.challenge, faces, view.names, view.line))
         view.message = await ctx.send(
             f"{member.mention}, {ctx.author.mention} wants to duel for **{amount:,}** {config.COIN}. You have a minute.",
             file=discord.File(picture, "duel.png"), view=view,

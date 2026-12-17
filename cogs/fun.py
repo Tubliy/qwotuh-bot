@@ -1,17 +1,19 @@
 """Small games and jokes."""
 import random
+from functools import partial
 
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from cogs.games import stage
+from core import ball_art, config
 
 BEATS = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
 ANSWERS = (
-    "Yes.", "No.", "Obviously.", "Not a chance.", "Ask again after the stream.", "Chat says yes.",
-    "I wouldn't bet Q Coins on it.", "Probably.", "Not looking good.", "Sure, why not.",
+    ("yes", "Yes"), ("no", "No"), ("yes", "Obviously"), ("no", "Not a chance"), ("maybe", "Ask again after the stream"), ("yes", "Chat says yes"),
+    ("no", "I wouldn't bet Q Coins on it"), ("yes", "Probably"), ("no", "Not looking good"), ("yes", "Sure, why not"),
 )
 
 
@@ -41,11 +43,17 @@ class Fun(commands.Cog):
         await ctx.send(f"🪙 **{random.choice(('Heads', 'Tails'))}**")
 
     @commands.hybrid_command(name="8ball")
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def eightball(self, ctx, *, question: str):
-        """Ask a question, get an answer."""
+        """Ask the magic 8 ball a question."""
+        question = question[:300]  # before checking, because the cut can make a new word
         if self.bot.get_cog("Moderation").blocked(question):
             raise commands.BadArgument("I'm not repeating that.")
-        await ctx.send(f"> {question[:300]}\n🎱 {random.choice(ANSWERS)}")
+        await ctx.defer()
+        (mood, answer), asked = random.choice(ANSWERS), f"> {question}"
+        quiet = partial(ctx.send, allowed_mentions=discord.AllowedMentions.none())  # or the bot could be made to ping people
+        await self.bot.get_cog("Games").reveal(
+            stage(quiet), partial(ball_art.shake, answer, mood), partial(ball_art.shaken, answer, mood), f"{asked}\n🎱 {answer}.", says=asked)
 
     @commands.hybrid_command()
     async def ppsize(self, ctx, member: discord.Member = None):

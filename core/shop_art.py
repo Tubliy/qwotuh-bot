@@ -1,5 +1,5 @@
 """The shop's pages as pictures. Names and prices come from the shop itself, so a picture can't show an old price.
-Drawing is slow, so call these through asyncio.to_thread."""
+Drawing is slow, so call these through core.drawing."""
 import io
 from functools import lru_cache
 
@@ -14,7 +14,7 @@ ART = config.ROOT / "assets"
 INK, GOLD = (16, 6, 40), (255, 205, 40)
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=12)  # about what one picture needs, because hosts have little memory
 def icon(path: str, size: int) -> Image.Image:
     with Image.open(ART / path) as im:
         return im.convert("RGBA").resize((size, size), Image.LANCZOS)

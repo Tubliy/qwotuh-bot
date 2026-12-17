@@ -1,12 +1,12 @@
 """Greets new members, gives them the Viewers role and keeps the member counter current."""
-import asyncio
 import logging
+from functools import partial
 
 import discord
 from discord.ext import commands, tasks
 
 from cogs.roles import PICKS
-from core import cards, config, lookup
+from core import cards, config, drawing, lookup
 
 log = logging.getLogger("welcome")
 COUNTER_ID = config._int("COUNTER_CHANNEL_ID", 1305085207917105172)
@@ -49,9 +49,9 @@ class Welcome(commands.Cog):
         file = discord.utils.MISSING
         try:
             avatar = await member.display_avatar.replace(size=256, static_format="png").read()
-            picture = await asyncio.to_thread(
+            picture = await drawing.draw(partial(
                 cards.welcome, avatar, cards.printable(member.display_name, member.name), guild.member_count,
-            )
+            ))
             file = discord.File(picture, "welcome.png")
             embed.set_image(url="attachment://welcome.png")
         except Exception:  # a greeting without its picture beats no greeting

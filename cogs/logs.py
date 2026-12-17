@@ -17,7 +17,7 @@ RED, GRAY = 0xEF4444, 0x6B7280
 
 
 # Staff commands that change something without making a case.
-STAFF = {"lock", "lockdown", "slowmode", "role", "nick", "clear", "qset", "doublecoins", "blockword", "golive", "delcase"}
+STAFF = {"lock", "lockdown", "slowmode", "role", "nick", "clear", "qset", "doublecoins", "blockword", "golive", "delcase", "drop"}
 
 
 class PauseInvites(discord.ui.View):

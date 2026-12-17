@@ -113,6 +113,10 @@ CREATE TABLE IF NOT EXISTS perks (  -- bought in the shop. until is empty for wh
     until REAL,
     PRIMARY KEY (user_id, kind)
 );
+CREATE TABLE IF NOT EXISTS stakes (  -- what everyone in the heist has in it right now. Paid back if the bot stops halfway
+    user_id INTEGER PRIMARY KEY,
+    coins INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS orders (  -- paid for, and waiting for qwotuh or a mod
     message_id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL,
@@ -122,11 +126,15 @@ CREATE TABLE IF NOT EXISTS orders (  -- paid for, and waiting for qwotuh or a mo
     gifted INTEGER NOT NULL  -- how much of the price was gift coins, so a refund gives back the same kind
 );
 """
+PAY_STAKES = (  # back to their owners
+    "UPDATE users SET coins = coins + (SELECT s.coins FROM stakes s WHERE s.user_id = users.user_id) "
+    "WHERE user_id IN (SELECT user_id FROM stakes)"
+)
 LINK_MINUTES = 30
 COPIES = 3  # backups kept next to the database
 # What is true right now. Bringing back an old copy must not repeat a live alert or forget a lockdown.
 CURRENT = {  # table and which rows
-    "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup') "
+    "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup', 'drop', 'heist') "
                 "OR key LIKE 'panel:%' OR key LIKE 'ticket:%'",
     "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1", "perks": "1",
 }
@@ -160,6 +168,8 @@ def prepare_copy(copy: Path, running: Path, before: float) -> None:
         with then:
             then.execute("UPDATE giveaways SET ended = 1 WHERE ends <= ?", (before,))
             then.execute("DELETE FROM reminders WHERE due <= ?", (before,))
+            then.execute(PAY_STAKES)  # a heist that was going on when the copy was made
+            then.execute("DELETE FROM stakes")
         for table, which in CURRENT.items():
             try:
                 rows = now.execute(f"SELECT * FROM {table} WHERE {which}").fetchall()
@@ -347,6 +357,50 @@ class Database:
             await self.conn.execute(
                 "UPDATE users SET coins = coins - ?, gifted = gifted - ? WHERE user_id = ?", (price - gifted, gifted, user_id))
             return gifted
+
+    async def pay_drop(self, people: list[int]) -> int:
+        """Split the coin drop that's out between these people, once. Returns what each got."""
+        async with self.writing():
+            drop = await self.get("drop")
+            if not drop:
+                return 0
+            share = drop["coins"] // len(people)
+            await self.conn.execute("DELETE FROM settings WHERE key = 'drop'")
+            await self.conn.executemany(
+                "INSERT INTO users (user_id, coins) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
+                "SET coins = coins + excluded.coins", [(user_id, share) for user_id in people],
+            )
+            return share
+
+    # --- heists: one at a time, so every stake belongs to the same one ---
+    async def stake(self, user_ids: list[int], bet: int) -> list[int]:
+        """Put everyone's bet aside. Returns who could pay."""
+        async with self.writing():
+            await self.conn.execute(PAY_STAKES)  # left over from one that couldn't be finished
+            await self.conn.execute("DELETE FROM stakes")
+            paid = []
+            for user_id in user_ids:
+                cur = await self.conn.execute(
+                    "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?", (bet, user_id, bet))
+                if cur.rowcount == 1:
+                    await self.conn.execute("INSERT INTO stakes VALUES (?, ?)", (user_id, bet))
+                    paid.append(user_id)
+            return paid
+
+    async def raise_stakes(self, coins: int) -> None:
+        """What everyone still inside gets if they leave now."""
+        await self.run("UPDATE stakes SET coins = ?", coins)
+
+    async def lose_stakes(self, user_ids: list[int]) -> None:
+        async with self.writing():
+            await self.conn.executemany("DELETE FROM stakes WHERE user_id = ?", [(u,) for u in user_ids])
+
+    async def pay_stakes(self, user_ids: list[int] | None = None) -> None:
+        """Hand out what's set aside for these people, or for everyone."""
+        async with self.writing():
+            for which, args in [("", ())] if user_ids is None else [(" AND user_id = ?", (u,)) for u in user_ids]:
+                await self.conn.execute(PAY_STAKES + which, args)
+                await self.conn.execute("DELETE FROM stakes WHERE 1" + which, args)
 
     async def claim_daily(self, user_id: int, amount: int, cooldown: int = 86400) -> float:
         """Pay the daily reward. Returns 0 if paid, else the seconds left to wait."""

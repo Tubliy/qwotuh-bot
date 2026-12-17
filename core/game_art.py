@@ -1,7 +1,8 @@
 """Pictures for the games: a GIF that plays once, then a still with the result, so nothing keeps looping.
-Drawing is slow, so call these through asyncio.to_thread."""
+Drawing is slow and needs memory, so call these through core.drawing."""
 import io
 import math
+from collections.abc import Iterator
 from functools import lru_cache
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
@@ -13,9 +14,13 @@ W, H = 1120, 630  # stills. The GIFs are half that, and Discord shows both at th
 SMALL = (W // 2, H // 2)
 CALM, WIN, LOSE = ((76, 29, 149), (91, 33, 182)), ((217, 119, 6), (245, 158, 11)), ((44, 24, 84), (54, 30, 102))
 SLOTS = ("cherry", "lemon", "grapes", "bell", "diamond")
+DROPS = {
+    "stack": CALM, "bag": ((29, 78, 216), (37, 99, 235)),
+    "group": ((14, 116, 144), (8, 145, 178)), "chest": ((190, 24, 93), (219, 39, 119)), "vault": ((24, 10, 56), (120, 72, 8)),
+}
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=2)  # an animation never needs more, and each is 3 MB
 def rays(colors: tuple, cx: int = W // 2, cy: int = 270) -> Image.Image:
     out = Image.new("RGB", (W, H), colors[0])
     draw = ImageDraw.Draw(out)
@@ -30,35 +35,94 @@ def put(page: Image.Image, art: Image.Image, x: float, y: float) -> None:
     page.paste(art, (round(x - art.width / 2), round(y - art.height / 2)), art)
 
 
-def gif(frames: list[Image.Image], times: list[int]) -> bytes:
-    """Frames share one set of colors, so nothing flickers. Without a loop setting it plays once."""
-    if frames[0].mode != "P":
-        picks = frames[:: max(1, len(frames) // 5)] + [frames[-1]]
-        sheet = Image.new("RGB", (SMALL[0], SMALL[1] * len(picks)))
-        for i, f in enumerate(picks):
-            sheet.paste(f, (0, i * SMALL[1]))
-        colors = sheet.quantize(128)
-        frames = [f.quantize(palette=colors, dither=Image.Dither.NONE) for f in frames]
+def gif(frames: Iterator[Image.Image], times: list[int]) -> bytes:
+    """Frames that already share their colors. Without a loop setting it plays once."""
     out = io.BytesIO()
-    frames[0].save(out, "GIF", save_all=True, append_images=frames[1:], duration=times, disposal=1, optimize=False)
+    next(frames).save(out, "GIF", save_all=True, append_images=frames, duration=times, disposal=1, optimize=False)
     return out.getvalue()
 
 
-def result(page: Image.Image, headline: str, color, line: str) -> io.BytesIO:
+def animated(draw, times: list[int], shades: int = 128) -> bytes:
+    """draw(i) gives frame i. A few are drawn first, to choose one set of colors, so nothing flickers.
+    Then only one at a time is there in full color, because all of them together need a lot of memory."""
+    last = len(times) - 1
+    picks = [*range(0, last + 1, max(1, (last + 1) // 5)), last]
+    sheet = Image.new("RGB", (SMALL[0], SMALL[1] * len(picks)))
+    for row, i in enumerate(picks):
+        sheet.paste(draw(i), (0, row * SMALL[1]))
+    colors = sheet.quantize(shades)
+    del sheet
+    return gif((draw(i).quantize(palette=colors, dither=Image.Dither.NONE) for i in range(len(times))), times)
+
+
+def face(avatar: bytes, size: int, ring) -> Image.Image:
+    out = Image.new("RGBA", (size + 28, size + 28))
+    out.paste(INK, (0, 0), rounded((size + 28, size + 28), size // 2 + 14))
+    out.paste(ring, (5, 5), rounded((size + 18, size + 18), size // 2 + 9))
+    with Image.open(io.BytesIO(avatar)) as im:
+        photo = Image.new("RGBA", (size, size), (49, 46, 129, 255))
+        photo.alpha_composite(im.convert("RGBA").resize((size, size), Image.LANCZOS))
+    out.paste(photo, (14, 14), rounded((size, size), size // 2))
+    return out
+
+
+def dim(art: Image.Image) -> Image.Image:
+    dark = ImageEnhance.Brightness(ImageEnhance.Color(art).enhance(.25)).enhance(.5)
+    dark.putalpha(art.getchannel("A"))
+    return dark
+
+
+class Film:
+    """Frames at half size, and how long each stays. The colors are chosen before the first frame, so every frame can be
+    stored small right away: hosts have little memory. `art` is what would lose its colors to the backgrounds, and
+    `words` are colors that have to be exact."""
+
+    def __init__(self, backs: list[Image.Image], art: list[Image.Image], words: list[tuple]):
+        self.frames, self.times = [], []
+        wide, tall = backs[0].size
+        rooms, things = Image.new("RGB", (wide, tall * len(backs))), Image.new("RGB", (70 * len(art), 140))
+        for i, part in enumerate(backs):
+            rooms.paste(part, (0, i * tall))
+        for i, one in enumerate(art):
+            one = one.resize((70, 70))
+            put(things, one, 35 + i * 70, 35)
+            put(things, dim(one), 35 + i * 70, 105)
+        left = 166 - len(words)  # each gets its own share of the 256
+        self.colors = Image.new("P", (1, 1))
+        self.colors.putpalette([
+            *rooms.quantize(90).getpalette()[:270], *things.quantize(left).getpalette()[:left * 3], *(c for color in words for c in color)])
+
+    def add(self, page: Image.Image, time: int = 50) -> None:
+        self.frames.append((page.reduce(2) if page.width == W else page).quantize(palette=self.colors, dither=Image.Dither.NONE))
+        self.times.append(time)
+
+    def done(self, stay: float = 1.6) -> tuple[bytes, float]:
+        """`stay` is how long people get to look at the last frame."""
+        self.times[-1] = 1500
+        self.frames.reverse()
+        frames = (self.frames.pop() for _ in range(len(self.frames)))  # saving makes its own copy, so each one can go right away
+        return gif(frames, self.times), (sum(self.times) - 1500) / 1000 + stay
+
+
+def words(page: Image.Image, headline: str, color, line: str, size: int = 104) -> Image.Image:
     draw = ImageDraw.Draw(page)
-    text(draw, W // 2, 492, headline, 104, W - 80, color, 12)
+    text(draw, W // 2, 492, headline, size, W - 80, color, 12)
     text(draw, W // 2, 580, line, 40, W - 80, (233, 224, 255), 6)
-    return png(page)
+    return page
+
+
+def result(page: Image.Image, headline: str, color, line: str) -> io.BytesIO:
+    return png(words(page, headline, color, line))
 
 
 # --- coin flip ---
 @lru_cache(maxsize=2)
 def flip(won: bool) -> tuple[bytes, float]:
     heads, tails = icon("games/qcoin.png", 300), icon("games/skull.png", 300)
-    frames, up, turns = [], 24, 7  # half turns in the air
-    back = rays(CALM)
-    for i in range(up + 7):
-        page, t = back.copy(), min(1, i / up)
+    up, turns = 24, 7  # half turns in the air
+
+    def draw(i: int) -> Image.Image:
+        page, t = rays(CALM).copy(), min(1, i / up)
         hop = math.sin(math.pi * t) * 195 if i <= up else (26, 34, 26, 10, 0, 0, 0)[i - up - 1]
         shadow = round(190 - hop * .4)
         ImageDraw.Draw(page).ellipse((W // 2 - shadow, 500, W // 2 + shadow, 540), fill=(46, 16, 101))
@@ -68,10 +132,9 @@ def flip(won: bool) -> tuple[bytes, float]:
         tall = max(18, round(300 * abs(math.cos(angle))))
         coin = face.resize((300, tall), Image.BILINEAR)
         put(page, coin, W // 2, 352 - hop)
-        frames.append(page.resize(SMALL, Image.LANCZOS))
-    times = [40] * len(frames)
-    times[-1] = 1500
-    return gif(frames, times), len(frames) * .04 + .5
+        return page.resize(SMALL, Image.LANCZOS)
+    times = [*[40] * (up + 6), 1500]
+    return animated(draw, times), len(times) * .04 + .5
 
 
 def flipped(won: bool, amount: int, line: str) -> io.BytesIO:
@@ -99,19 +162,19 @@ def machine() -> Image.Image:
     return page
 
 
-@lru_cache(maxsize=2)
-def strip(blurred: bool) -> Image.Image:
+def strip() -> Image.Image:
     """All symbols under each other, twice, so any window fits in it."""
     out = Image.new("RGB", (WIDE, PITCH * 12), (250, 246, 255))
     for i in range(12):
         put(out, icon(f"games/{SLOTS[i % 5]}.png", 210), WIDE // 2, PITCH * i + PITCH // 2)
-    return out.filter(ImageFilter.BoxBlur((0, 34))) if blurred else out
+    return out
 
 
 @lru_cache(maxsize=1)
 def reels() -> tuple[Image.Image, Image.Image, Image.Image]:
     """The machine and both strips at GIF size, in one set of colors. After this a frame is only pasting."""
-    parts = [im.resize((im.width // 2, im.height // 2), Image.LANCZOS) for im in (machine(), strip(False), strip(True))]
+    sharp = strip()
+    parts = [im.resize((im.width // 2, im.height // 2), Image.LANCZOS) for im in (machine(), sharp, sharp.filter(ImageFilter.BoxBlur((0, 34))))]
     sheet = Image.new("RGB", (SMALL[0] + WIDE, PITCH * 6))
     sheet.paste(parts[0], (0, 0))
     sheet.paste(parts[1], (SMALL[0], 0))
@@ -125,8 +188,9 @@ def spin(symbols: list[str]) -> tuple[bytes, float]:
     base, sharp, smooth = reels()
     stops = [.9, 1.5, 3.1 if symbols[0] == symbols[1] else 2.1]
     speed, brake = 15, .5  # symbols a second, and how long stopping takes
-    frames, pitch = [], PITCH // 2
-    for n in range(round((stops[-1] + .25) / .05)):
+    pitch = PITCH // 2
+
+    def draw(n: int) -> Image.Image:
         now, frame = n * .05, base.copy()
         for i, symbol in enumerate(symbols):
             left = stops[i] - now
@@ -140,19 +204,18 @@ def spin(symbols: list[str]) -> tuple[bytes, float]:
             top = round((at + (5 if at < .5 else 0) + .5) * pitch - TALL / 4)
             window = (smooth if left >= brake else sharp).crop((0, top, WIDE // 2, top + TALL // 2))
             frame.paste(window, ((LEFT + i * STEP) // 2, TOP // 2))
-        frames.append(frame)
-    times = [50] * len(frames)
-    times[-1] = 1500
-    return gif(frames, times), len(frames) * .05 + .3
+        return frame
+    times = [*[50] * (round((stops[-1] + .25) / .05) - 1), 1500]
+    return gif(map(draw, range(len(times))), times), len(times) * .05 + .3
 
 
 def spun(symbols: list[str], headline: str, won: bool, line: str) -> io.BytesIO:
-    page = machine().copy()
+    page, fruits = machine().copy(), strip()
     for i, symbol in enumerate(symbols):
         x, top = LEFT + i * STEP, SLOTS.index(symbol) * PITCH + PITCH // 2 - TALL // 2
         hit = won and symbols.count(symbol) > 1
         page.paste(GOLD if hit else INK, (x - 8, TOP - 8), rounded((WIDE + 16, TALL + 16), 26))
-        window = strip(False).crop((0, top + PITCH * 5, WIDE, top + PITCH * 5 + TALL))
+        window = fruits.crop((0, top + PITCH * 5, WIDE, top + PITCH * 5 + TALL))
         if won and not hit:
             window = ImageEnhance.Brightness(window).enhance(.45)
         page.paste(window, (x, TOP), rounded((WIDE, TALL), 20))
@@ -166,26 +229,23 @@ def spun(symbols: list[str], headline: str, won: bool, line: str) -> io.BytesIO:
 @lru_cache(maxsize=1)
 def unbox() -> tuple[bytes, float]:
     closed, opened = icon("shop/box.png", 340), icon("games/open.png", 440)
-    frames, times = [], []
-    for i in range(30):  # shakes harder and harder
-        page = rays(CALM).copy()
-        power = i / 30
-        turned = closed.rotate(math.sin(i * 1.9) * 16 * power, Image.BICUBIC, expand=True)
-        put(page, turned, W // 2 + math.sin(i * 2.7) * 22 * power, 330 - abs(math.sin(i * 1.3)) * 30 * power)
-        frames.append(page.resize(SMALL, Image.LANCZOS))
-        times.append(50)
-    for size in (520, 900, 1500):  # a flash, then it's open
-        page = rays(WIN).copy()
-        ImageDraw.Draw(page).ellipse((W // 2 - size // 2, 320 - size // 2, W // 2 + size // 2, 320 + size // 2), fill=(255, 250, 225))
-        frames.append(page.resize(SMALL, Image.LANCZOS))
-        times.append(50)
-    for size in (300, 400, 480, 440):
-        page = rays(WIN).copy()
-        put(page, opened.resize((size, size), Image.BILINEAR), W // 2, 320)
-        frames.append(page.resize(SMALL, Image.LANCZOS))
-        times.append(50)
-    times[-1] = 1500
-    return gif(frames, times), len(frames) * .05 + .5
+    shakes, flashes, sizes = 30, (520, 900, 1500), (300, 400, 480, 440)
+
+    def draw(i: int) -> Image.Image:
+        page, after = rays(CALM if i < shakes else WIN).copy(), i - shakes
+        if after < 0:  # shakes harder and harder
+            power = i / shakes
+            turned = closed.rotate(math.sin(i * 1.9) * 16 * power, Image.BICUBIC, expand=True)
+            put(page, turned, W // 2 + math.sin(i * 2.7) * 22 * power, 330 - abs(math.sin(i * 1.3)) * 30 * power)
+        elif after < len(flashes):  # a flash, then it's open
+            half = flashes[after] // 2
+            ImageDraw.Draw(page).ellipse((W // 2 - half, 320 - half, W // 2 + half, 320 + half), fill=(255, 250, 225))
+        else:
+            size = sizes[after - len(flashes)]
+            put(page, opened.resize((size, size), Image.BILINEAR), W // 2, 320)
+        return page.resize(SMALL, Image.LANCZOS)
+    times = [*[50] * (shakes + len(flashes) + len(sizes) - 1), 1500]
+    return animated(draw, times), len(times) * .05 + .5
 
 
 def unboxed(headline: str, line: str) -> io.BytesIO:
@@ -194,51 +254,107 @@ def unboxed(headline: str, line: str) -> io.BytesIO:
     return result(page, headline, WHITE, line)
 
 
-# --- duel ---
-def face(avatar: bytes, size: int, ring) -> Image.Image:
-    out = Image.new("RGBA", (size + 28, size + 28))
-    out.paste(INK, (0, 0), rounded((size + 28, size + 28), size // 2 + 14))
-    out.paste(ring, (5, 5), rounded((size + 18, size + 18), size // 2 + 9))
-    with Image.open(io.BytesIO(avatar)) as im:
-        photo = Image.new("RGBA", (size, size), (49, 46, 129, 255))
-        photo.alpha_composite(im.convert("RGBA").resize((size, size), Image.LANCZOS))
-    out.paste(photo, (14, 14), rounded((size, size), size // 2))
-    return out
+# --- coin drops ---
+FLOOR = 400  # where a drop lands
+SHOWN = 8  # how many of the people in on a group chest fit on the picture
 
 
-def dim(art: Image.Image) -> Image.Image:
-    dark = ImageEnhance.Brightness(ImageEnhance.Color(art).enhance(.25)).enhance(.5)
-    dark.putalpha(art.getchannel("A"))
-    return dark
+def coins(page: Image.Image, t: float, start: float, many: int) -> None:
+    """Coins thrown up and out, then down past the edge. t goes from 0 to 1."""
+    coin = icon("games/qcoin.png", 84)
+    for n in range(many):
+        side = (2 * n + 1) / many - 1
+        put(page, coin, W // 2 + side * (110 + 480 * t), start - (1000 + 170 * (n * 7 % 5)) * t + 1900 * t * t)
 
 
-def versus(avatars: list[bytes], names: list[str], line: str, lit: int | None = None) -> Image.Image:
-    page = rays(CALM).copy()
-    draw = ImageDraw.Draw(page)
-    for i, x in enumerate((240, W - 240)):
-        on = lit in (None, i)
-        art = face(avatars[i], 280 if on else 250, (168, 85, 247) if i == 0 else (249, 115, 22))
-        put(page, art if on else dim(art), x, 220)
-        text(draw, x, 432, names[i], 52, 420, WHITE if on else (150, 140, 180))
-    put(page, icon("games/swords.png", 220), W // 2, 220)
-    text(draw, W // 2, 560, line, 64, W - 80, GOLD, 9)
-    return page
+def standing(page: Image.Image, kind: str, squash: float = 1, hop: float = 0, lean: float = 0) -> None:
+    """The closed drop on the floor."""
+    art, shadow = icon(f"drops/{kind}.png", 330), round(170 - hop * .2)
+    ImageDraw.Draw(page).ellipse(
+        (W // 2 - shadow, FLOOR - 18, W // 2 + shadow, FLOOR + 22), fill=tuple(c // 2 for c in DROPS[kind][0]))
+    if squash != 1:
+        art = art.resize((round(330 / squash ** .5), round(330 * squash)), Image.BILINEAR)
+    if lean:
+        art = art.rotate(lean, Image.BICUBIC)
+    put(page, art, W // 2, FLOOR + 5 - art.height / 2 - hop)
 
 
-def challenge(avatars: list[bytes], names: list[str], line: str) -> io.BytesIO:
-    return png(versus(avatars, names, line))
+@lru_cache(maxsize=5)
+def fall(kind: str, name: str) -> bytes:
+    """It falls in, bounces, and coins fly off. The last frame stays up until someone grabs it.
+    The first one shows it too, for people who have moving pictures turned off."""
+    land = 7
+
+    def draw(i: int) -> Image.Image:
+        page, since = rays(DROPS[kind]).copy(), i - land
+        if 0 <= since < 21:
+            coins(page, since / 19, FLOOR - 90, 12)
+        hop = 200 * (1 - (i / land) ** 2) if since < 0 else 90 * math.sin(math.pi * (since - 2) / 7) if 2 <= since <= 9 else 0
+        standing(page, kind, {0: .72, 1: .84, 9: .88, 10: .95}.get(since, 1), hop)
+        title = f"{name.capitalize()}!" if since >= 0 else "Coin drop!"
+        words(page, title, GOLD, "Everyone who's in gets a share" if kind == "group" else "First to grab it keeps it", {0: 126, 1: 118, 2: 110}.get(since, 104))
+        return page.reduce(2)
+    return animated(draw, [40] * 30)
 
 
-def fight(avatars: list[bytes], names: list[str], line: str, winner: int) -> tuple[bytes, float]:
-    """The light jumps between the two, slower and slower, and stops on the winner."""
-    sides = [versus(avatars, names, line, lit).resize(SMALL, Image.LANCZOS) for lit in (0, 1)]
-    times = [70, 70, 70, 80, 80, 90, 100, 120, 140, 170, 210, 260, 330, 420]
-    frames = [sides[(len(times) + i + winner) % 2] for i in range(len(times))] + [sides[winner]]
-    return gif(frames, [*times, 1500]), sum(times) / 1000 + .7
+def winners(avatars: list[bytes]) -> list[Image.Image]:
+    return [face(avatar, 170 if len(avatars) > 1 else 290, GOLD) for avatar in avatars]
 
 
-def fought(avatar: bytes, name: str, prize: int) -> io.BytesIO:
+def prize(kind: str, photos: list[Image.Image], line: str, amount: int, t: float = 1) -> Image.Image:
+    """Who got it and how much. Before t is 1 it's still on its way there: the number counts up and the winners pop in.
+    One winner is on the left of it. More are on both sides, over each other when there isn't room."""
     page = rays(WIN).copy()
-    put(page, face(avatar, 310, GOLD), W // 2 - 90, 212)
-    put(page, icon("games/trophy.png", 240), W // 2 + 170, 260)
-    return result(page, f"+{prize:,}", WHITE, f"{name} wins the duel")
+    slide = min(1, max(0, (t - .55) / .3))
+    slide = slide * slide * (3 - 2 * slide)
+    if t < 1:
+        coins(page, min(1, t * 1.15), 260, 16)
+    many = len(photos) > 1
+    if slide:
+        half = (len(photos) + 1) // 2
+        for i, photo in enumerate(photos):
+            size, row = round(photo.width * slide), (half, len(photos) - half)[i >= half]
+            x = (200 if i < half else W - 200) + (i % half - (row - 1) / 2) * min(206, 180 / max(1, row - 1)) if many else W // 2 - 190
+            put(page, photo if slide == 1 else photo.resize((size, size), Image.BILINEAR), x, 215)
+    pop = 1 + .35 * max(0, 1 - t * 6) - .1 * math.sin(math.pi * min(1, t * 5))  # bursts out too big, then settles
+    size = round(380 * pop)
+    put(page, icon(f"drops/{kind}-open.png", 380).resize((size, size), Image.BILINEAR) if size != 380 else
+        icon(f"drops/{kind}-open.png", 380), W // 2 + (0 if many else 180 * slide), 215)
+    counted = amount if t >= .8 else round(amount * (1 - (1 - t / .8) ** 2) / 50) * 50
+    return words(page, f"+{counted:,}{' each' if many else ''}", WHITE, line if slide == 1 else "", 124 if .8 <= t < .9 else 104)
+
+
+def opening(kind: str, avatars: list[bytes], line: str, amount: int) -> tuple[bytes, float]:
+    """It rattles harder and harder, bursts open, and coins pour out while the number counts up."""
+    photos, shakes, last = winners(avatars), 19, 28
+
+    def rattle(i: int) -> Image.Image:
+        page, power = rays(DROPS[kind]).copy(), i / (shakes - 1)
+        glow = round(120 + 260 * power)  # light starts to come out
+        if power > .35:
+            draw = ImageDraw.Draw(page)
+            for n in range(12):
+                a = math.tau * (n + i * .12) / 12
+                draw.polygon([(W // 2, 240), *((W // 2 + glow * math.cos(a + d), 240 + glow * math.sin(a + d)) for d in (-.1, .1))], fill=GOLD)
+        standing(page, kind, 1, abs(math.sin(i * 1.4)) * 34 * power, math.sin(i * 2.1) * 13 * power)
+        return page
+
+    def draw(i: int) -> Image.Image:
+        after = i - shakes
+        if after < 0:
+            page = rattle(i)
+        elif after < 2:  # ducks before it jumps
+            page = rays(DROPS[kind]).copy()
+            standing(page, kind, (.8, .66)[after])
+        elif after == 2:
+            page = rays(WIN).copy()
+            ImageDraw.Draw(page).ellipse((W // 2 - 560, 240 - 560, W // 2 + 560, 240 + 560), fill=(255, 250, 225))
+        else:
+            page = prize(kind, photos, line, amount, (after - 3) / last)
+        return page.reduce(2)
+    times = [*[40] * shakes, 60, 60, *[50] * (last + 1), 1500]
+    return animated(draw, times, 256), (sum(times) - 1500) / 1000 + .4  # more colors, for the photo
+
+
+def grabbed(kind: str, avatars: list[bytes], line: str, amount: int) -> io.BytesIO:
+    return png(prize(kind, winners(avatars), line, amount))

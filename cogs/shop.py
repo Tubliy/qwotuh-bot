@@ -17,7 +17,7 @@ from PIL import Image, ImageOps
 from cogs.games import BOX_PRICE, box_odds, stage
 from cogs.moderation import Moderation
 from cogs.welcome import kept_roles
-from core import config, lookup, shop_art
+from core import config, drawing, lookup, shop_art
 from core.blueprint import ROLES
 from core.live import IDLE
 
@@ -123,11 +123,16 @@ def small_picture(data: bytes) -> bytes:
     """Any picture as a PNG that Discord takes as an emoji."""
     try:
         with Image.open(io.BytesIO(data)) as im:
+            # Progressive ones can't be opened small. One made of thousands of layers would keep the bot busy for minutes
+            heavy = "progressive" in im.info and (im.width * im.height > 13_000_000 or data.count(b"\xff\xda") > 100)
             im.draft("RGB", (256, 256))  # a phone photo is opened small right away
-            if im.width * im.height > 8_000_000:
+            if heavy or im.width * im.height > 2048 * 2048:
                 raise commands.BadArgument("That picture is too big. Send a smaller one.")
-            im = ImageOps.exif_transpose(im).convert("RGBA")
+            ImageOps.exif_transpose(im, in_place=True)  # a copy would need the memory twice
+            if im.mode != "RGB":
+                im = im.convert("RGBA")
             im.thumbnail((128, 128), Image.LANCZOS)
+            im = im.convert("RGBA")
             out = io.BytesIO()
             im.save(out, "PNG", optimize=True)
             return out.getvalue()
@@ -280,7 +285,7 @@ class Shop(commands.Cog):
                     "picture": f"shop/{key}.png", "name": ITEMS[key].name, "note": ITEMS[key].note, "on": key not in off,
                     "price": "Not right now" if key in off else f"{ITEMS[key].price:,}",
                 } for key in SHELF[tab]]
-            page = await asyncio.to_thread(shop_art.page, cards, 5 if tab == "prestige" else 3, TABS[tab][1])
+            page = await drawing.draw(partial(shop_art.page, cards, 5 if tab == "prestige" else 3, TABS[tab][1]))
             self.drawn[tab] = off, page.getvalue()
         return discord.File(io.BytesIO(self.drawn[tab][1]), "shop.png")
 
@@ -576,7 +581,7 @@ class Shop(commands.Cog):
             raise commands.BadArgument("The server has no room for more emojis. Tell a mod.")
         if not picture or picture.size > 10_000_000:
             raise commands.BadArgument("Send a picture smaller than 10 MB.")
-        small = await asyncio.to_thread(small_picture, await picture.read())
+        small = await drawing.draw(partial(small_picture, await picture.read()))
         return await self.order(member, name, key="emoji", file=discord.File(io.BytesIO(small), "emoji.png"))
 
     @tasks.loop(minutes=10)

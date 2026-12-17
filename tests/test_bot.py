@@ -1,5 +1,6 @@
 """Runs without Discord, TikTok or Twitch: python -m pytest"""
 import asyncio
+import contextlib
 import copy
 import datetime as dt
 import gzip
@@ -18,28 +19,30 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from discord.ext import commands
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 import qwotuhbot
 from cogs.community import Community
+from cogs.drops import CHANNELS, EVERY, GAP, GOLDEN, KINDS, MESSAGES, SHARE, STAYS, Drops, Grab
 from cogs.economy import Board, Economy, level_for, xp_for
-from cogs.fun import rps_result
+from cogs.fun import ANSWERS, Fun, rps_result
 from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, Duel, Games, slot_payout
 from cogs.gifts import Gifts
 from cogs.giveaways import Giveaways
+from cogs import heists
 from cogs.health import DAILY_MAX, NEEDED, Health
 from cogs.live import BLIND_ROUNDS, Live
 from cogs.logs import Logs, RAID_JOINS
 from cogs.moderation import COPY_CHANNELS, Moderation, load_words, parse_duration
 from cogs.server import Server, channel_changes, describe, plan, role_order
-from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, ShopButton, clean_name, read_color
+from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, ShopButton, clean_name, read_color, small_picture
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
-from core import cards, config, lookup, shop_art
+from core import ball_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, shop_art, social_art, stash_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
-from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_room, read_videos, step
+from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, read_fans, read_room, read_videos, step
 
 ON, OFF, UNKNOWN = {"tiktok": True}, {"tiktok": False}, {"tiktok": None}
 
@@ -645,12 +648,67 @@ def test_duel_moves_coins_once():
             await duel.accept.callback(click)
             await duel.accept.callback(click)  # double click
             assert sorted([await db.coins(1), await db.coins(2)]) == [40, 160]
+            await db.earn(1, coins=200), await db.earn(2, coins=200)
+            broken = patch("cogs.games.duel_art.fight", side_effect=MemoryError)
+            for trouble in (patch.object(click, "edit_original_response", AsyncMock(side_effect=[forbidden(), None, None])), broken):
+                with trouble:  # they're paid, so they also see who won
+                    await Duel(games, a, b, 60, faces).accept.callback(click)
+                    end = click.edit_original_response.await_args.kwargs
+                    assert "won the duel" in end["content"] and end["attachments"][0].filename == "result.png"
+            assert await db.coins(1) + await db.coins(2) == 600
             poor = Duel(games, a, b, 1000, faces)
             await poor.accept.callback(click)
         assert "can't cover" in click.edit_original_response.call_args.kwargs["content"]
-        assert await db.coins(1) + await db.coins(2) == 200
+        assert await db.coins(1) + await db.coins(2) == 600
         await db.close()
     asyncio.run(go())
+
+
+def test_duel_is_a_fight():
+    coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+    faces, names = [coin, (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()], ["W" * 32, "x"]
+    for winner in (0, 1, 0, 1):  # every fight goes differently
+        data, seconds = duel_art.fight(faces, names, 2_000_000, winner)
+        moving = Image.open(io.BytesIO(data))
+        assert moving.n_frames > 60 and "loop" not in moving.info and len(data) < 6_000_000 and 5 < seconds < 11
+    assert Image.open(duel_art.challenge(faces, names, "10 each")).size == Image.open(duel_art.fought(faces, names, 20, 1)).size == (1120, 630)
+
+
+def test_8ball():
+    async def go():
+        db, guild, shop = await open_shop()
+        sent = NS(edit=AsyncMock())
+        ctx = NS(defer=AsyncMock(), send=AsyncMock(return_value=sent))
+        with pytest.raises(commands.BadArgument):
+            await Fun.eightball.callback(Fun(shop.bot), ctx, question="is he a slur")
+        with pytest.raises(commands.BadArgument):  # only a bad word once it's cut
+            with patch.object(shop.bot.get_cog("Moderation"), "blocked", lambda text: text.endswith("slur")):
+                await Fun.eightball.callback(Fun(shop.bot), ctx, question="x" * 295 + " slurping")
+        assert not ctx.defer.await_count
+        for dropped in (None, aiohttp.ServerDisconnectedError()):  # the answer comes anyway
+            ctx.send.side_effect = [dropped or sent, sent]
+            with quick(), patch("random.choice", return_value=("no", "Not a chance")):
+                await Fun.eightball.callback(Fun(shop.bot), ctx, question="hello " * 100)
+            end = (ctx.send if dropped else sent.edit).await_args.kwargs
+            assert end["content"] == f"> {('hello ' * 100)[:300]}\n🎱 Not a chance." and len(end.get("files") or end["attachments"]) == 1
+        first = ctx.send.await_args_list[0].kwargs
+        assert first["content"].startswith("> hello") and "chance" not in first["content"]  # the ball tells
+        assert first["allowed_mentions"].to_dict() == {"parse": []}  # nobody gets pinged through the bot
+        await db.close()
+    asyncio.run(go())
+
+
+def test_8ball_pictures():
+    for mood, answer in ANSWERS:
+        assert mood in ball_art.MOODS and ball_art.lines(answer)[1] > 60  # readable on a phone
+        assert " ".join(ball_art.lines(answer)[0]) == answer
+    still = Image.open(ball_art.shaken(answer, mood))
+    data, seconds = ball_art.shake(answer, mood)
+    moving = Image.open(io.BytesIO(data))
+    assert still.size == (1120, 630) and "loop" not in moving.info and len(data) < 1_500_000 and 3 < seconds < 5
+    moving.seek(moving.n_frames - 1)
+    apart = ImageChops.difference(moving.convert("RGB"), still.convert("RGB").reduce(2)).convert("L")
+    assert ImageStat.Stat(apart).mean[0] < 8  # it ends on the same picture
 
 
 def test_voice_only_deletes_rooms_it_made():
@@ -1290,6 +1348,27 @@ def video_page(*ids, private=()):
     return f'<script id="__FRONTITY_CONNECT_STATE__" type="application/json">{json.dumps(data)}</script>'
 
 
+def test_socials_show_his_tiktok_numbers():
+    async def go():
+        info = {"userInfo": {"followerCount": 167900, "heartCount": 16900000}}
+        html = f'<script id="__FRONTITY_CONNECT_STATE__" type="application/json">{json.dumps({"source": {"data": {"x": info, "y": 1}}})}</script>'
+        fans = read_fans(html)
+        assert fans == {"followers": 167900, "likes": 16900000}
+        assert [social_art.short(n) for n in (0, 999, 1000, 9999, 167900, 999_999, 16_900_000)] == ["0", "999", "1K", "9.9K", "167.9K", "999.9K", "16.9M"]
+        live = NS(fans={}, last={})
+        cog, sent = Utility(NS(get_cog={"Live": live}.get)), []
+        for live.fans, live.last in (({}, {}), (fans, {"tiktok": True, "twitch": None})):
+            ctx = NS(defer=AsyncMock(), send=AsyncMock())
+            await Utility.socials.callback(cog, ctx)
+            what = ctx.send.call_args.kwargs
+            sent.append(what["file"].fp.read())
+            assert Image.open(io.BytesIO(sent[-1])).size == (1120, 630) and len(what["view"].children) == 4
+        assert sent[0] != sent[1]
+        with pytest.raises(StopIteration):
+            read_fans(video_page(1))  # kept as it was then
+    asyncio.run(go())
+
+
 def test_new_video_is_posted_once():
     async def go():
         db, now = await memory_db(), int(time.time())
@@ -1509,6 +1588,8 @@ def test_every_cog_loads(tmp_path, monkeypatch):
             assert len(commands) == len({c.name for c in commands}) > 30
             for command in commands:
                 command.to_dict(bot.tree)  # raises if Discord would reject the shape
+            assert "drop:grab" in {b.custom_id for v in bot.persistent_views for b in v.children}
+            assert bot.get_cog("Drops").tidy.is_running()
     asyncio.run(go())
 
 
@@ -1586,7 +1667,7 @@ class ShopGuild:
 
 
 class ShopMember:
-    bot, display_name, mention, display_avatar = False, "x", "<@1>", NS(url="https://x")
+    bot, name, display_name, mention, display_avatar = False, "x", "x", "<@1>", NS(url="https://x")
 
     def __init__(self, guild, id, *roles):
         self.guild, self.id, self.mine, self.send, self.fail = guild, id, set(roles), AsyncMock(), None
@@ -1617,7 +1698,7 @@ def press(shop, member, private=False, opened_by=None):
     return NS(
         user=member, client=shop.bot, permissions=NS(moderate_members=True),
         message=NS(flags=NS(ephemeral=private), interaction_metadata=opened_by and NS(user=opened_by)),
-        response=NS(defer=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock(), is_done=lambda: True),
+        response=NS(defer=AsyncMock(), send_modal=AsyncMock(), edit_message=AsyncMock(), send_message=AsyncMock(), is_done=lambda: True),
         followup=NS(send=AsyncMock()), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(),
     )
 
@@ -2014,6 +2095,41 @@ def test_bought_roles_come_back_on_rejoin():
     asyncio.run(go())
 
 
+# --- /coins ---
+def test_coins_shows_what_they_are_kept_in():
+    async def go():
+        db, guild, shop = await open_shop()
+        cog, games = Economy(shop.bot), shop.bot.get_cog("Games")
+        cog.photo, games.reveal = AsyncMock(return_value=("x", None)), AsyncMock()
+        me, admin = ShopMember(guild, 1), ShopMember(guild, 2)
+        me.guild_permissions, admin.guild_permissions = NS(administrator=False), NS(administrator=True)
+        await db.earn(1, coins=1200, gifted=50)
+        await db.earn(2, coins=9000)
+        for member, total, line, text in ((None, 1250, "#1 on the leaderboard", "50 of them"), (admin, 9000, "Spend them in the /shop", "9,000"),
+                                          (ShopMember(guild, 3), 0, "Chat, use /daily or grab a drop to fill it", "**0**")):
+            await Economy.coins.callback(cog, NS(author=me, guild=guild, defer=AsyncMock(), send=AsyncMock()), member)
+            _, moving, still, said = games.reveal.call_args.args
+            assert moving.args[2:] == still.args[2:] == (total, line) and text in said and ("gifts" in said) == (total == 1250)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_every_stash_has_its_picture():
+    photo = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    least = [s[0] for s in stash_art.STASHES]
+    assert least == sorted(set(least)) and least[:2] == [0, 1]
+    for coins, at in [(n, i) for i, n in enumerate(least)] + [(n - 1, i) for i, n in enumerate(least[1:])] + [(10**9, len(least) - 1)]:
+        assert stash_art.level(coins) == at
+    for coins in (0, 1, 5000, 10**9):
+        still = Image.open(stash_art.counted(photo, "W" * 32, coins, "#1 on the leaderboard"))
+        data, seconds = stash_art.count(photo, "W" * 32, coins, "#1 on the leaderboard")
+        moving = Image.open(io.BytesIO(data))
+        assert still.size == (1120, 630) and "loop" not in moving.info and len(data) < 3_000_000 and seconds < 4
+        moving.seek(moving.n_frames - 1)
+        apart = ImageChops.difference(moving.convert("RGB"), still.convert("RGB").reduce(2)).convert("L").crop((20, 110, 280, 220))
+        assert ImageStat.Stat(apart).mean[0] < 12  # it ends on the same number
+
+
 # --- leaderboard ---
 def test_leaderboard_leaves_out_admins_and_shows_your_own_place():
     async def go():
@@ -2137,6 +2253,603 @@ def test_game_result_shows_even_if_the_animation_cannot():
         assert await db.coins(1) == 24_000
         await db.close()
     asyncio.run(go())
+
+
+def test_game_result_after_a_dropped_connection_or_a_deleted_post():
+    async def go():
+        games, sizes = Games(NS(db=None)), []
+
+        async def show(**what):
+            sizes.append(len(what["attachments"][0].fp.read()))
+            if len(sizes) == 2:
+                raise aiohttp.ServerDisconnectedError()
+        with quick():
+            await games.reveal(show, lambda: (b"moving", 0), lambda: io.BytesIO(b"still one"), "You won")
+            assert sizes == [6, 9, 9]  # the whole picture again, not what was left of it
+            gone = AsyncMock(side_effect=discord.NotFound(NS(status=404, reason="gone"), "gone"))
+            await games.reveal(gone, lambda: (b"moving", 0), lambda: io.BytesIO(b"still one"), "You won")
+            assert gone.await_count == 2
+    asyncio.run(go())
+
+
+def test_animations_play_to_the_end():
+    coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+    for gif, seconds in (
+        game_art.flip(True), game_art.spin(["bell", "bell", "lemon"]), game_art.spin(["bell", "lemon", "lemon"]), game_art.unbox(),
+        game_art.opening("bag", [coin], "x", 500), heist_art.drive([coin]), duel_art.fight([coin] * 2, ["a", "b"], 5, 0),
+    ):
+        moving, long = Image.open(io.BytesIO(gif)), 0
+        for i in range(moving.n_frames - 1):
+            moving.seek(i)
+            long += moving.info["duration"]
+        assert long / 1000 <= seconds < long / 1000 + 2
+
+
+def test_pictures_are_drawn_one_at_a_time():
+    async def go():
+        busy, most = [], []
+
+        def picture():
+            busy.append(1)
+            time.sleep(.01)
+            most.append(len(busy))
+            busy.pop()
+            return len(most)
+        with patch("core.drawing.tidy") as tidy:
+            assert await asyncio.gather(*(drawing.draw(picture) for _ in range(4))) == [1, 2, 3, 4] and set(most) == {1}
+            with pytest.raises(ZeroDivisionError):
+                await drawing.draw(lambda: 1 / 0)
+            assert tidy.call_count == 5 and await drawing.draw(picture) == 5
+    asyncio.run(go())
+
+
+# --- coin drops ---
+async def drop_bot():
+    db, guild, shop = await open_shop()
+    posted = []
+
+    async def send(text, file, view):
+        post = NS(id=1000 + len(posted), text=text, file=file.filename, button=view.grab.label, delete=AsyncMock(), edit=AsyncMock())
+        posted.append(post)
+        return post
+    channel = guild.general
+    channel.send, channel.guild = AsyncMock(side_effect=send), guild
+    channel.get_partial_message = lambda id: posted[id - 1000]
+    shop.bot.get_channel = {channel.id: channel}.get
+    drops, economy = Drops(shop.bot), Economy(shop.bot)
+    shop.bot.is_home = lambda g: g is guild
+    shop.bot.get_cog = {"Games": shop.bot.get_cog("Games"), "Economy": economy, "Drops": drops}.get
+    economy.photo = AsyncMock(return_value=("x", None))
+    return db, guild, drops, posted
+
+
+def on_drop(drops, member, post):
+    click = press(drops, member)
+    click.message = NS(id=post.id)
+    return click
+
+
+def test_drop_pays_only_the_first():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        people = [ShopMember(guild, n) for n in range(1, 6)]
+        assert await drops.post(guild.general, "chest") and posted[0].file == "drop.gif" and "treasure chest" in posted[0].text
+        assert not await drops.post(guild.general)  # one at a time
+        coins = (await db.get("drop"))["coins"]
+        for p in people:
+            await db.earn(p.id, coins=700, gifted=50)
+        assert KINDS["chest"].low <= coins <= KINDS["chest"].high and f"{coins:,}" not in posted[0].text
+        clicks = [on_drop(drops, p, posted[0]) for p in people]
+        with quick():
+            await asyncio.gather(*(Grab().grab.callback(c) for c in clicks))
+            await Grab().grab.callback(clicks[0])  # pressed again
+        have = sorted([((u := await db.user(p.id))["gifted"], u["coins"]) for p in people])
+        assert have == [(50, 700)] * 4 + [(50, 700 + coins)] and not db.conn.in_transaction
+        assert sum(c.followup.send.await_count for c in clicks) == 5
+        winner = next(c for c in clicks if c.edit_original_response.await_count)
+        shown = [c.kwargs for c in winner.edit_original_response.await_args_list]
+        assert shown[0]["view"] is None and [f.filename for s in shown[1:] for f in s["attachments"]] == ["game.gif", "result.png"]
+        assert f"{coins:,}" in shown[-1]["content"] and shown[-1]["view"] is None
+        assert await drops.post(guild.general) and len(posted) == 2
+        await Grab().grab.callback(old := on_drop(drops, people[0], posted[0]))  # the first one's button does nothing now
+        assert old.followup.send.await_count == 1 and await db.get("drop")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_drop_nobody_wants_goes_away():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        await drops.post(guild.general, "bag")
+        await drops.clear()
+        assert await db.get("drop") and not posted[0].delete.await_count
+        later = time.time() + STAYS + 1
+        with patch("time.time", return_value=later):
+            late = on_drop(drops, ShopMember(guild, 1), posted[0])
+            await Grab().grab.callback(late)
+            assert late.followup.send.await_count == 1 and await db.coins(1) == 0
+            posted[0].delete.side_effect = discord.NotFound(NS(status=404, reason="gone"), "gone")  # a mod was quicker
+            assert await drops.post(guild.general)  # doesn't have to wait for the clean-up
+        assert posted[0].delete.await_count == 1 and (await db.get("drop"))["message"] == posted[1].id
+        with patch.object(db, "set", AsyncMock(side_effect=sqlite3.OperationalError("full"))), patch("time.time", return_value=later * 2):
+            with pytest.raises(sqlite3.OperationalError):
+                await drops.post(guild.general)
+        assert posted[2].delete.await_count == 1  # a drop that can't be paid doesn't stay up
+        await db.close()
+    asyncio.run(go())
+
+
+def test_deleted_drop_makes_room_and_still_pays():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        await drops.post(guild.general, "bag")
+        await drops.on_raw_message_delete(NS(message_id=5))
+        assert not await drops.post(guild.general)
+        await drops.on_raw_bulk_message_delete(NS(message_ids={5, posted[0].id}))
+        assert await drops.post(guild.general, "vault")
+        click = on_drop(drops, ShopMember(guild, 1), posted[1])
+        coins = (await db.get("drop"))["coins"]
+        click.edit_original_response.side_effect = discord.NotFound(NS(status=404, reason="gone"), "gone")  # deleted right after the press
+        await Grab().grab.callback(click)
+        assert await db.coins(1) == coins and f"{coins:,}" in click.followup.send.call_args.args[0]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_drops_come_from_people_talking_not_from_spam():
+    drops, now = Drops(NS()), time.monotonic()
+
+    def says(who, at):
+        with patch("time.monotonic", return_value=now + at):
+            return drops.is_time(who)
+    assert not any(says(1, GAP + i) for i in range(50))  # fifty messages in a minute count once
+    assert not any(says(1, GAP + i * EVERY) for i in range(1, 60))  # talking alone never brings one
+    assert says(2, GAP + 60 * EVERY)
+    start = GAP + 61 * EVERY
+    assert not any(says(who, start + i * EVERY) for i in range(GAP // EVERY - 2) for who in (3, 4))  # too soon after the last
+    assert says(3, start + GAP)
+    drops.left = 3
+    assert [says(who, start * 3) for who in (5, 6, 7)] == [False, False, True]
+
+
+def test_golden_hour_brings_drops_three_times_as_often():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        start = time.monotonic()
+        for golden, wait in ((False, GAP), (True, GAP / GOLDEN)):
+            for at, comes in ((wait - 5, False), (wait + 5, True)):
+                drops.last, drops.left, drops.people = start, 6 if golden else 2, {8}
+                drops.counted.clear()
+                with patch("time.monotonic", return_value=start + at):
+                    drops.is_time(9, golden)
+                    assert drops.is_time(7, golden) is comes
+        assert not await drops.golden()
+        await drops.post(guild.general, "bag")
+        assert "golden" not in posted[0].text and posted[0].button == "Grab it"
+        await db.set("live", {**IDLE, "active": True})
+        await db.run("DELETE FROM settings WHERE key = 'drop'")
+        await drops.post(guild.general, "bag")
+        assert await drops.golden() and "golden hour" in posted[1].text
+        await db.close()
+    asyncio.run(go())
+
+
+def test_winner_hears_it_when_the_post_is_gone_or_the_connection_drops():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        gone, dropped = discord.NotFound(NS(status=404, reason="gone"), "gone"), aiohttp.ServerDisconnectedError()
+        for edits, private in ([None, None, gone], 1), ([dropped, None, None], 0):
+            await drops.post(guild.general, "bag")
+            coins, click = (await db.get("drop"))["coins"], on_drop(drops, ShopMember(guild, 1), posted[-1])
+            click.edit_original_response.side_effect = edits
+            with quick():
+                await Grab().grab.callback(click)
+            told = click.followup.send.await_args.args[0] if private else click.edit_original_response.await_args.kwargs["content"]
+            assert f"{coins:,}" in told and click.followup.send.await_count == private
+        await drops.post(guild.general, "group")
+        drop = await db.get("drop")
+        await db.set("drop", {**drop, "people": [1], "ends": time.time() - 1})
+        posted[-1].edit.side_effect = [dropped, None, None]
+        with quick():
+            await drops.clear()
+        assert f"{drop['coins']:,}" in posted[-1].edit.await_args.kwargs["content"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_own_emoji_takes_photos_but_nothing_that_fills_the_memory():
+    def photo(size, kind="JPEG", mode="RGB", **how):
+        out = io.BytesIO()
+        Image.new(mode, size, "red").save(out, kind, **how)
+        return out.getvalue()
+    for good in (photo((4032, 3024)), photo((4032, 3024), progressive=True), photo((2048, 2048), "PNG", "RGBA"), photo((300, 200), "PNG", "P"), photo((300, 200), "WEBP")):
+        small = Image.open(io.BytesIO(small_picture(good)))
+        assert max(small.size) == 128 and small.mode == "RGBA"
+    layers = photo((64, 64), progressive=True)
+    at = layers.rindex(b"\xff\xda")
+    for bad in (photo((5000, 3000), progressive=True), layers[:at] + layers[at:-2] * 200 + layers[-2:], photo((3000, 3000), "PNG"), b"x"):
+        with pytest.raises(commands.BadArgument):
+            small_picture(bad)
+
+
+def test_group_chest_is_shared_by_everyone_in_time():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        await drops.post(guild.general, "group")
+        coins, people = (await db.get("drop"))["coins"], [ShopMember(guild, n) for n in range(1, 8)]
+        clicks, naps = [on_drop(drops, p, posted[0]) for p in people], []
+        slept = asyncio.Event()
+
+        async def sleep(seconds):
+            naps.append(seconds)
+            await slept.wait()
+        with patch("cogs.drops.asyncio", NS(**{**vars(asyncio), "sleep": sleep})), patch("cogs.games.asyncio.sleep", AsyncMock()):
+            first = asyncio.create_task(Grab().grab.callback(clicks[0]))
+            while not naps:
+                await asyncio.sleep(0)
+                await db.one("SELECT 1")
+            await asyncio.gather(*(Grab().grab.callback(c) for c in clicks[1:]))
+            await Grab().grab.callback(clicks[1])  # pressed again
+            assert clicks[1].followup.send.await_count == 1 and len(naps) == 1 and SHARE - 1 < naps[0] < SHARE + 1
+            assert not await drops.post(guild.general) and await db.coins(1) == 0
+            with patch("time.time", return_value=time.time() + SHARE + 1):
+                late = on_drop(drops, ShopMember(guild, 9), posted[0])
+                await Grab().grab.callback(late)
+                slept.set()
+                await first
+        assert [await db.coins(p.id) for p in people] == [coins // 7] * 7 and await db.coins(9) == 0
+        shown = [c.kwargs for c in posted[0].edit.await_args_list]
+        assert f"{coins // 7:,}" in shown[-1]["content"] and shown[-1]["attachments"][0].filename == "result.png" and not posted[0].delete.await_count
+        assert await drops.post(guild.general)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_group_chest_opens_after_a_restart():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        for n, gone in enumerate((False, True)):
+            await drops.post(guild.general, "group")
+            drop = await db.get("drop")
+            await db.set("drop", {**drop, "people": [1, 2], "ends": time.time() - 1})
+            if gone:
+                drops.bot.get_channel = lambda id: None  # nowhere to show it, but it's paid
+            before = await db.coins(1)
+            with quick():
+                await drops.clear()
+            assert await db.coins(1) - before == drop["coins"] // 2 and await db.get("drop") is None
+            assert posted[n].edit.await_count == (0 if gone else 3)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_group_chest_that_gets_deleted_still_pays():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        for people, each in (([1, 2], 2), ([], 1)):
+            await drops.post(guild.general, "group")
+            drop, before = await db.get("drop"), await db.coins(1)
+            await db.set("drop", {**drop, "people": people, "ends": time.time() + 20})
+            await drops.on_raw_bulk_message_delete(NS(message_ids={drop["message"], 5}))
+            assert await db.get("drop") is None and await db.coins(1) - before == (drop["coins"] // 2 if people else 0)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_drops_only_land_in_chat():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        drops.is_time, drops.post = MagicMock(return_value=True), AsyncMock(side_effect=[forbidden(), True])
+        person, bot = NS(id=1, bot=False), NS(id=2, bot=True)
+        for author, channel in ((person, guild.modlog), (bot, guild.general), (person, guild.general), (person, guild.general)):
+            await drops.on_message(NS(guild=guild, author=author, channel=channel))
+        assert drops.post.await_count == 2 and drops.is_time.call_count == 2
+        await db.set("lockdown", {})
+        await drops.on_message(NS(guild=guild, author=person, channel=guild.general))
+        assert drops.post.await_count == 2
+        await db.close()
+    asyncio.run(go())
+
+
+def test_every_drop_has_its_pictures():
+    assert sum(d.times for d in KINDS.values()) == 100 and set(KINDS) == set(game_art.DROPS) and MESSAGES[0] > 1
+    assert all(lookup.plain(config.CHANNELS.get(c, c)) in {lookup.plain(x.name) for cat in LAYOUT for x in cat.channels} for c in CHANNELS)
+    coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+    for kind, drop in KINDS.items():
+        assert drop.low % 50 == drop.high % 50 == 0
+        won = kind, [coin] * (8 if kind == "group" else 1), "W" * 32, drop.high
+        still = Image.open(game_art.grabbed(*won))
+        for moving in (game_art.fall(kind, drop.name), game_art.opening(*won)[0]):
+            picture = Image.open(io.BytesIO(moving))
+            assert picture.n_frames > 20 and "loop" not in picture.info and len(moving) < 2_000_000
+        picture.seek(picture.n_frames - 1)  # the opening ends on the result, so swapping them can't be seen
+        apart = ImageChops.difference(picture.convert("RGB"), still.convert("RGB").reduce(2)).convert("L")
+        assert still.size == (1120, 630) and ImageStat.Stat(apart).mean[0] < 8
+
+
+# --- heists ---
+class Heist:
+    """A heist without Discord: everyone's presses are scripted, and nothing gets drawn."""
+
+    def __init__(self, db, guild, cog):
+        self.db, self.guild, self.cog, self.shown, self.script = db, guild, cog, [], []
+
+    async def show(self, **what):
+        self.shown.append(what)
+        if isinstance(what.get("view"), (heists.Choice, heists.Lobby)):
+            for member, key in self.script.pop(0):
+                click = press(self.cog, member)
+                if isinstance(what["view"], heists.Lobby):
+                    await getattr(what["view"], key).callback(click)
+                else:
+                    await what["view"].press(key, click)
+        return NS(id=7, channel=NS(id=8))
+
+    def texts(self):
+        return [s["content"] for s in self.shown if "content" in s]
+
+
+@pytest.fixture
+def undrawn(monkeypatch):
+    """Only the rules of a heist, because drawing takes long."""
+    moving = heist_art.snip, heist_art.search, heist_art.grab, heist_art.drive
+    monkeypatch.setattr(heists, "drawing", NS(draw=AsyncMock(
+        side_effect=lambda picture: (b"", 0) if getattr(picture, "func", None) in moving else io.BytesIO(b""))))
+
+
+async def heist_bot():
+    db, guild, shop = await open_shop()
+    cog, economy = heists.Heists(shop.bot), Economy(shop.bot)
+    games = shop.bot.get_cog("Games")
+    shop.bot.get_cog = {"Games": games, "Economy": economy, "Heists": cog}.get
+    economy.photo = AsyncMock(return_value=("x", None))
+    return Heist(db, guild, cog)
+
+
+def rigged(wrong: list[str], police: list[int]):
+    """Which wire and place are bad, and what the police roll."""
+    return patch("cogs.heists.random", NS(choice=MagicMock(side_effect=wrong), randrange=MagicMock(side_effect=police)))
+
+
+def test_heist_pays_each_for_their_own_choices(undrawn):
+    async def go():
+        h = await heist_bot()
+        people = [ShopMember(h.guild, n) for n in range(1, 6)]
+        for p in people:
+            p.display_name, p.mention = f"p{p.id}", f"<@{p.id}>"
+            await h.db.earn(p.id, coins=1000, gifted=50)
+        a, b, c, d, e = people
+        h.script = [
+            [(p, "join") for p in (b, c, d, e)] + [(a, "start")],
+            [(a, "red"), (b, "blue"), (c, "white"), (d, "red"), (e, "red"), (a, "blue")],  # a changes their mind in time
+            [(a, "locker"), (b, "crate"), (d, "trash"), (e, "crate"), (e, "crate")],  # c is too slow, so it picks one
+            [(a, "run"), (c, "more"), (d, "more")],
+            [(c, "more"), (d, "more")],
+            [(c, "run")],  # d is too slow, so d runs too
+        ]
+        with rigged(["yellow", "curtain", "crate"], [99, 99]), patch.object(heists, "THINK", .1):
+            await h.cog.rob(a, 500, h.show)
+        assert not h.script
+        assert [(await h.db.user(p.id))["coins"] for p in people] == [500 + 800, 500, 500 + 1400, 500 + 1400, 500]
+        assert [(await h.db.user(p.id))["gifted"] for p in people] == [50] * 5 and not await h.db.all("SELECT * FROM stakes")
+        end = h.texts()[-1]
+        assert "<@1> got away with **800**" in end and "<@2> got caught and lost **500**" in end and "<@4> got away with **1,400**" in end
+        before_result = [t for t in h.texts() if "Red:" in t or "Blue:" in t][-1]
+        assert "got caught" not in before_result  # the animation tells, not the text above it
+        assert "Too slow: <@3>" in [t for t in h.texts() if "Locker:" in t][-1] and any("ran with" in t for t in h.texts())
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_vault_can_be_emptied_or_lost(undrawn):
+    async def go():
+        for police, has in ([19], 500), ([20, 30, 40, 50], 500 + 4000), ([20, 30, 40, 49], 500):
+            h = await heist_bot()
+            me = ShopMember(h.guild, 1)
+            await h.db.earn(1, coins=1000)
+            h.script = [[(me, "start")], [(me, "red")], [(me, "crate")], *[[(me, "more")] for _ in police]]
+            with rigged(["blue", "trash"], list(police)):
+                await h.cog.rob(me, 500, h.show)
+            assert await h.db.coins(1) == has and not h.script
+            await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_is_never_worth_farming():
+    back, past = [], 9 / 16
+    for level, times in enumerate(heists.LOOT):
+        back.append(past * times)
+        if level < len(heists.POLICE):
+            past *= 1 - heists.POLICE[level] / 100
+    assert len(heists.LOOT) == len(heists.POLICE) + 1 and max(back) < .95 and min(back) > .7
+    assert list(heists.WIRES.choices) == list(heist_art.WIRES) and list(heists.PLACES.choices) == list(heist_art.SPOTS)
+    assert len(heist_art.WIRES) == len(heist_art.SPOTS) == len(heist_art.PLACES) == 4
+
+
+def test_heist_lobby(undrawn):
+    async def go():
+        h = await heist_bot()
+        host, rich, poor = (ShopMember(h.guild, n) for n in (1, 2, 3))
+        await h.db.earn(1, coins=500)
+        await h.db.earn(2, coins=500)
+        await h.db.earn(3, coins=499, gifted=5000)
+        lobby = heists.Lobby(h.cog, host, 500)
+
+        for member, what, crew, done in (
+            (poor, "join", [host], False), (rich, "start", [host], False), (rich, "join", [host, rich], False),
+            (rich, "join", [host, rich], False), (rich, "leave", [host], False), (rich, "leave", [host], False),
+            (rich, "join", [host, rich], False), (host, "start", [host, rich], True), (rich, "leave", [host, rich], True),
+        ):
+            await getattr(lobby, what).callback(press(h.cog, member))
+            assert (lobby.crew, lobby.done.is_set()) == (crew, done), what
+        full = heists.Lobby(h.cog, host, 1)
+        for n in range(10, 10 + heists.CREW + 2):
+            await h.db.earn(n, coins=1)
+            await full.join.callback(press(h.cog, ShopMember(h.guild, n)))
+        assert len(full.crew) == heists.CREW and full.done.is_set()
+        h.script = [[(host, "leave")]]
+        await h.cog.rob(host, 500, h.show)
+        assert "called it off" in h.texts()[-1] and await h.db.coins(1) == 500  # nothing is taken before it starts
+        h.script = [[(rich, "join"), (host, "start")]]
+        await h.db.run("UPDATE users SET coins = 0")  # spent while they were waiting
+        await h.cog.rob(host, 500, h.show)
+        assert "heist is off" in h.texts()[-1] and not await h.db.all("SELECT * FROM stakes")
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_that_breaks_off_pays_back(undrawn):
+    async def go():
+        h = await heist_bot()
+        me = ShopMember(h.guild, 1)
+        gone = discord.NotFound(NS(status=404, reason="gone"), "gone")
+        ctx = NS(author=me, channel=NS(mention="#x"), defer=AsyncMock(), send=AsyncMock())
+        await h.db.earn(1, coins=1000)
+        for at, has in ((2, 1000), (4, 1300)):  # at the wires, then in the vault with 1.6 times the bet
+            h.script = [[(me, "start")], [(me, "red")], [(me, "crate")], [(me, "more")]]
+            asked = []
+
+            async def show(**what):
+                if isinstance(what.get("view"), (heists.Choice, heists.Lobby)):
+                    asked.append(1)
+                    if len(asked) == at:
+                        raise gone
+                return await h.show(**what)
+            with rigged(["blue", "trash"], [99]), patch("cogs.heists.stage", lambda send: show):
+                with pytest.raises(commands.BadArgument):
+                    await heists.Heists.heist.callback(h.cog, ctx, 500)
+            assert await h.db.coins(1) == has and h.cog.channel is None
+        with pytest.raises(commands.BadArgument):
+            await heists.Heists.heist.callback(h.cog, ctx, 5000)
+        assert h.cog.channel is None
+        h.cog.channel = ctx.channel
+        with pytest.raises(commands.BadArgument):
+            await heists.Heists.heist.callback(h.cog, ctx, 100)  # one at a time
+        assert h.cog.channel is ctx.channel
+        await h.db.stake([1], 300)
+        await h.cog.cog_load()  # the bot stopped halfway
+        assert await h.db.coins(1) == 1300
+        await h.db.stake([1], 300)
+        assert await h.db.stake([1], 1300) == [1]  # what was left over is paid back before the next one
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_tells_the_crew_when_it_breaks_off(undrawn):
+    async def go():
+        h = await heist_bot()
+        me, said = ShopMember(h.guild, 1), []
+        ctx = NS(author=me, channel=NS(mention="#x"), defer=AsyncMock(), send=AsyncMock())
+        await h.db.earn(1, coins=1000)
+        h.script = [[(me, "start")], [(me, "red")]]
+
+        async def show(**what):
+            if [a for a in what.get("attachments", []) if a.filename == "heist.gif"]:
+                raise aiohttp.ServerDisconnectedError()  # only an animation, so it goes on without it
+            if isinstance(what.get("view"), heists.Choice) and len(h.script) == 0:
+                assert await h.db.get("heist") == [8, 7]
+                raise discord.DiscordServerError(NS(status=500, reason="x"), "x")
+            said.append(what.get("content"))
+            return await h.show(**what)
+        with rigged(["blue"], []), patch("cogs.heists.stage", lambda send: show), pytest.raises(discord.DiscordServerError):
+            await heists.Heists.heist.callback(h.cog, ctx, 500)
+        assert "broke off" in said[-1] and await h.db.coins(1) == 1000 and h.cog.channel is None and await h.db.get("heist") is None
+
+        post = NS(edit=AsyncMock())  # the bot stopped in the middle of one
+        h.cog.bot.get_channel = lambda id: NS(get_partial_message=lambda m: post) if id == 8 else None
+        for saved, edits in (([8, 7], 1), ([9, 7], 1), (None, 1)):
+            if saved:
+                await h.db.set("heist", saved)
+            await h.cog.on_ready()
+            assert post.edit.await_count == edits and await h.db.get("heist") is None
+        await h.db.set("heist", [8, 7])
+        h.cog.channel = ctx.channel  # only reconnected, and it's still going on
+        await h.cog.on_ready()
+        assert await h.db.get("heist") and post.edit.await_count == 1
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_result_is_right_even_without_its_picture(undrawn):
+    async def go():
+        h = await heist_bot()
+        me, said = ShopMember(h.guild, 1), []
+        ctx = NS(author=me, channel=NS(mention="#x"), defer=AsyncMock(), send=AsyncMock())
+        await h.db.earn(1, coins=1000)
+        h.script = [[(me, "start")], [(me, "red")], [(me, "crate")], [(me, "run")]]
+
+        async def show(**what):
+            if isinstance(what.get("view"), heists.Choice):
+                assert await h.db.get("heist") == [8, 7]  # since people could join, so a restart can say it's off
+            if "heist is over" in (what.get("content") or "") and lost:
+                raise lost.pop()
+            said.append(what.get("content"))
+            return await h.show(**what)
+        script = h.script
+        for times, has in ((1, 1300), (2, 1600)):  # the second one in a row is an error, but what they read is still true
+            h.script, lost = list(script), [aiohttp.ServerDisconnectedError() for _ in range(times)]
+            with rigged(["blue", "trash"], []), patch("cogs.heists.stage", lambda send: show):
+                with pytest.raises(aiohttp.ServerDisconnectedError) if times == 2 else contextlib.nullcontext():
+                    await heists.Heists.heist.callback(h.cog, ctx, 500)
+            assert "got away with **800**" in said[-1] and await h.db.coins(1) == has
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_buttons_pressed_at_the_last_moment(undrawn):
+    async def go():
+        h = await heist_bot()
+        host, other = ShopMember(h.guild, 1), ShopMember(h.guild, 2)
+        for who in (host, other):
+            lobby = heists.Lobby(h.cog, host, 500)
+            lobby.crew.append(other)
+            click = press(h.cog, who)
+
+            async def answer():  # the heist starts while Discord is being answered
+                crew.extend(lobby.crew)
+                lobby.done.set()
+            crew, click.response.defer = [], answer
+            await lobby.leave.callback(click)
+            assert who not in crew and not click.edit_original_response.await_count
+            await lobby.wait_for(1)
+            late = press(h.cog, ShopMember(h.guild, 3))
+            await h.db.earn(3, coins=500)
+            await lobby.join.callback(late)
+            assert "Too late" in late.response.send_message.call_args.args[0] and not lobby.is_finished()
+
+        choice, shown = heists.Choice([host, other], "?", heists.WIRES.choices), []
+        first, second = press(h.cog, host), press(h.cog, other)
+
+        async def slow(content):
+            await asyncio.sleep(.02)
+            shown.append(content)
+        first.edit_original_response = second.edit_original_response = slow
+        both = asyncio.gather(choice.press("red", first), choice.press("blue", second))
+        await choice.wait_for(1)
+        async with choice.editing:
+            shown.append(choice.words(True))
+        await both
+        assert "Still thinking" not in shown[-1] and "Blue: <@1>" in shown[-1]  # the newest list is the one that stays
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_heist_pictures():
+    coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
+    for many in (1, 8):
+        crew = [coin] * many
+        for still in (heist_art.lobby(crew, 10_000), heist_art.wires(), heist_art.spots(), heist_art.vault(crew, 45_000, 50),
+                      heist_art.getaway(crew, [80_000, 0] * 4 if many == 8 else [0], 10_000)):
+            assert Image.open(still).size == (1120, 630)
+        for wrong in ("red", "white"):  # somebody picked it, or nobody did
+            assert len(heist_art.snip(crew, ["red"] * many, wrong, "x")[0]) < 2_000_000
+        for wrong in ("crate", "locker"):
+            assert len(heist_art.search(crew, ["crate"] * many, wrong, "x")[0]) < 2_000_000
+        for stays in ([True] * many, [False] * many, [True] + [False] * (many - 1)):
+            for busted in (True, False):
+                gif, seconds = heist_art.grab(crew, stays, 800, 1000, busted, "x")
+                assert len(gif) < 2_500_000 and seconds < 7
+        assert heist_art.drive(crew)[1] < 3
 
 
 def test_bot_puts_up_its_picture_once():
