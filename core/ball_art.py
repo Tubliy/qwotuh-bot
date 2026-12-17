@@ -1,12 +1,12 @@
 """The pictures for /8ball: the ball gets shaken, rolls over from the 8 to its window, and the answer floats up in there.
 Drawing is slow, so call these through core.drawing."""
-import io
 import itertools
 import math
+from functools import lru_cache
 
 from PIL import Image, ImageDraw
 
-from core.cards import WHITE, font, png
+from core.cards import WHITE, font, jpeg
 from core.game_art import W, Film, put
 from core.shop_art import ART, INK, icon
 
@@ -16,33 +16,31 @@ DISCS = (("eight", .576, 0), ("window", .688, 180))  # how wide on the ball, and
 X, Y, NEAR, FAR = W // 2, 315, 1000, 440  # the ball comes closer for the answer
 
 
-def tent(width: int) -> Image.Image:
+def tent() -> Image.Image:
     with Image.open(ART / "ball" / "tent.png") as im:
-        return im.convert("RGB").resize((width, width * 9 // 16), Image.LANCZOS)
+        return im.convert("RGB")
 
 
-def part(name: str, wide: int, tall: int) -> Image.Image:
-    """Every frame needs another size. Only one small copy stays in memory, which is enough for the animation."""
-    path = f"ball/{name}.png"
-    return icon(path, 500).resize((wide, tall), Image.BILINEAR) if wide <= 500 else icon.__wrapped__(path, wide)
-
-
-def ball(size: int, turn: float) -> Image.Image:
+def ball(parts: dict[str, Image.Image], size: int, turn: float) -> Image.Image:
     """turn 0 shows the 8, and 180 the window."""
-    out = part("ball", size, size)
+    out = parts["ball"].resize((size, size), Image.BILINEAR)
     for name, wide, at in DISCS:
         angle = math.radians((turn - at + 180) % 360 - 180)
         tall = wide * math.cos(angle)
         if tall > .04:  # on this side of the ball
-            put(out, part(name, round(wide * size), round(tall * size)), size / 2, size * (.5 + math.sqrt(.25 - wide * wide / 4) * math.sin(angle)))
-    out.alpha_composite(part("shine", size, size))
+            put(out, parts[name].resize((round(wide * size), round(tall * size)), Image.BILINEAR),
+                size / 2, size * (.5 + math.sqrt(.25 - wide * wide / 4) * math.sin(angle)))
+    out.alpha_composite(parts["shine"].resize((size, size), Image.BILINEAR))
     return out
 
 
-def window(width: int) -> Image.Image:
-    """Up close, with nothing in it yet."""
-    page = tent(width)
-    put(page, ball(NEAR * width // W, 180), X * width / W, Y * width / W)
+@lru_cache(maxsize=2)
+def window(k: float) -> Image.Image:
+    """Up close, with nothing in it yet. k is how big the page is."""
+    size, page = round(NEAR * k), tent()
+    parts = {name: icon.__wrapped__(f"ball/{name}.png", round(size * wide)) for name, wide in (("ball", 1), ("eight", .576), ("window", .688), ("shine", 1))}
+    page = page.resize((round(page.width * k), round(page.height * k)), Image.BOX)
+    put(page, ball(parts, size, 180), X * k, Y * k)
     return page
 
 
@@ -57,58 +55,64 @@ def lines(answer: str) -> tuple[list[str], float]:
     return best
 
 
-def die(answer: str, mood: str) -> Image.Image:
+def die(answer: str, mood: str, k: float) -> Image.Image:
     """What floats in the ball: a triangle with the answer on it."""
-    out = Image.new("RGBA", (1120, 1120), (*INK, 0))  # twice as big, so the edges get smooth
+    k *= 2  # twice as big first, so the edges get smooth
+    side, middle = round(560 * k), 280 * k
+    out = Image.new("RGBA", (side, side), (*INK, 0))
     draw, (color, shadow) = ImageDraw.Draw(out), MOODS[mood]
-    for reach, round_, fill, up in ((380, 96, INK, 46), (380, 74, shadow, 46), (362, 66, color, 62)):
-        corners = [(560 + reach * math.cos(math.radians(a)), 560 - up + reach * math.sin(math.radians(a))) for a in (90, 210, 330)]
+    for reach, round_, fill, up in ((190, 48, INK, 23), (190, 37, shadow, 23), (181, 33, color, 31)):
+        reach, round_ = reach * k, round_ * k
+        corners = [(middle + reach * math.cos(math.radians(a)), middle - up * k + reach * math.sin(math.radians(a))) for a in (90, 210, 330)]
         draw.polygon(corners, fill)
-        draw.line([*corners, corners[0]], fill, round_ * 2)
+        draw.line([*corners, corners[0]], fill, round(round_ * 2))
         for x, y in corners:
             draw.ellipse([x - round_, y - round_, x + round_, y + round_], fill)
     rows, size = lines(answer)
-    rows, f = [(row, 490 + (i - (len(rows) - 1) / 2) * size * 2) for i, row in enumerate(rows)], font(round(size * 2))
-    for edge in range(4, 23, 2):  # one thick edge would leave dots in the holes of letters
+    rows, f = [(row, (245 + (i - (len(rows) - 1) / 2) * size) * k) for i, row in enumerate(rows)], font(round(size * k))
+    for edge in (3, 6, 9, 11):  # one thick edge would leave dots in the holes of letters
         for row, y in rows:
-            draw.text((560, y), row, INK, f, anchor="mm", stroke_width=edge, stroke_fill=INK)
+            draw.text((middle, y), row, INK, f, anchor="mm", stroke_width=edge * k, stroke_fill=INK)
     for row, y in rows:
-        draw.text((560, y), row, WHITE, f, anchor="mm")
-    return out.resize((560, 560), Image.LANCZOS)
+        draw.text((middle, y), row, WHITE, f, anchor="mm")
+    return out.reduce(2)
 
 
-def answered(page: Image.Image, art: Image.Image, up: float = 1, lean: float = 0) -> Image.Image:
-    """`up` is how far the answer has come up: it gets bigger and clearer."""
-    scale = page.width / W
-    page, size = page.copy(), round(art.width * scale * (.55 + .45 * up))
-    art = art.resize((size, size), Image.LANCZOS)
-    if up < 1:
-        art = art.rotate(lean, Image.BICUBIC)
-        art.putalpha(art.getchannel("A").point(lambda v: round(v * up)))
-    put(page, art, X * scale, (Y + 60 * (1 - up)) * scale)
-    return page
-
-
-def shake(answer: str, mood: str) -> tuple[bytes, float]:
-    shakes, rolls, rises, back = 16, 18, 14, tent(W // 2)
-    eight, glass, art = ball(FAR // 2, 0), ball(FAR // 2, 180), die(answer, mood)
-    film = Film([back], [eight, glass, glass, art, art], [WHITE, INK, BUBBLE, ORANGE, *MOODS[mood]])
-    for i in range(shakes + 5):  # and then it hangs still for a moment
-        page, hard = back.copy(), math.sin(math.pi * min(1, i / shakes))
-        put(page, eight.rotate(18 * hard * math.sin(i * 2.1 + .5), Image.BICUBIC), X / 2 + 52 * hard * math.sin(i * 2.1), Y / 2 - 16 * hard * abs(math.sin(i * 1.3)))
-        film.add(page)
+@lru_cache(maxsize=1)
+def shaking() -> tuple[Film, Image.Image]:
+    """Everything until the answer comes, which is the same every time, and the window it comes up in."""
+    shakes, rolls, back = 27, 26, tent().reduce(2)
+    parts = {name: icon.__wrapped__(f"ball/{name}.png", 500) for name in ("ball", "eight", "window", "shine")}
+    eight, glass, near = ball(parts, FAR // 2, 0), ball(parts, FAR // 2, 180), window(.5)
+    film = Film([back, near], [eight, glass, *(die("Yes", mood, .25) for mood in MOODS)], [WHITE, INK, BUBBLE, ORANGE, *(c for pair in MOODS.values() for c in pair)])
+    for i in range(shakes + 7):  # and then it hangs still for a moment
+        t, hard = i * .6, math.sin(math.pi * min(1, i / shakes))
+        turned = eight.rotate(18 * hard * math.sin(t * 2.1 + .5), Image.BILINEAR) if i < shakes else eight
+        film.move(back, [(turned, X + 104 * hard * math.sin(t * 2.1), Y - 32 * hard * abs(math.sin(t * 1.3)))])
     for i in range(rolls):
-        t, page = (i + 1) / rolls, back.copy()
+        t = (i + 1) / rolls
         size = FAR + (NEAR - FAR) * t * t * (3 - 2 * t)
-        put(page, ball(round(size / 2), 540 * (1 - (1 - t) ** 3)), X / 2, Y / 2)  # one and a half times around
-        film.add(page)
-    near = window(W // 2)
-    film.add(near, 250)
-    for i in range(rises):
+        film.move(back, [(ball(parts, round(size / 2), 540 * (1 - (1 - t) ** 3)), X, Y)])  # one and a half times around
+    film.move(near, [], 250)
+    return film, near
+
+
+@lru_cache(maxsize=10)  # there are ten answers, so all of them are ready
+def shake(answer: str, mood: str) -> tuple[bytes, float]:
+    start, near = shaking()
+    film, art, rises = start.copy(), die(answer, mood, .5), 26
+    for i in range(rises):  # it gets bigger and clearer on its way up
         t = (i + 1) / rises
-        film.add(answered(near, art, 1 - (1 - t) ** 2, 24 * (1 - t) * math.cos(t * 9)), 60)
-    return film.done(.4)
+        up = 1 - (1 - t) ** 2
+        size = round(art.width * (.55 + .45 * up))
+        rising = art.resize((size, size), Image.BILINEAR).rotate(24 * (1 - t) * math.cos(t * 9), Image.BILINEAR) if t < 1 else art
+        if up < .98:
+            rising.putalpha(rising.getchannel("A").point(lambda v, up=up: round(v * up)))
+        film.move(near, [(rising, X, Y + 60 * (1 - up))])
+    return film.done(.7)
 
 
-def shaken(answer: str, mood: str) -> io.BytesIO:
-    return png(answered(window(W), die(answer, mood)))
+def shaken(answer: str, mood: str) -> bytes:
+    page = window(1).copy()
+    put(page, die(answer, mood, 1), X, Y)
+    return jpeg(page)

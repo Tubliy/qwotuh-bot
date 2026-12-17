@@ -12,6 +12,7 @@ import discord
 from discord.ext import commands
 
 from core import cards, config, drawing, duel_art, game_art
+from core.answer import Press
 
 log = logging.getLogger("games")
 NOT_ENOUGH = "You don't have that many earned coins. Coins from TikTok gifts only work in the shop."
@@ -68,13 +69,18 @@ class Again(discord.ui.View):
     async def press(self, play, interaction: discord.Interaction):
         if self.is_finished():
             return  # two quick clicks
+        if interaction.message.flags.ephemeral:  # can't be changed anymore if Discord gave up on this press, so ask before coins move
+            await interaction.response.defer()
+            if self.is_finished():
+                return  # the other click was faster
         self.stop()
-        await interaction.response.defer()
+        show = Press(interaction).change
         try:
-            await play(interaction.edit_original_response)
+            await play(show)
         except Exception as e:
+            with suppress(discord.HTTPException):  # first, because after an answer of its own the post can't be changed
+                await show(view=None)
             await interaction.client.on_slash_error(interaction, e)
-            await interaction.edit_original_response(view=None)
 
     async def on_timeout(self):
         try:
@@ -84,12 +90,18 @@ class Again(discord.ui.View):
 
 
 class Duel(discord.ui.View):
+    """The fight is drawn while the other one is still deciding, so it starts as soon as they accept."""
+
     def __init__(self, games, host: discord.Member, rival: discord.Member, amount: int, faces: list[bytes]):
         super().__init__(timeout=60)
         self.games, self.players, self.amount, self.faces = games, (host, rival), amount, faces
         self.names = [cards.printable(p.display_name, p.name) for p in self.players]
         self.line = f"{amount:,} each, winner takes {amount * 2:,}"
         self.message: discord.Message | None = None
+        self.won, self.film = random.randrange(2), None
+
+    def prepare(self) -> None:
+        self.film = asyncio.ensure_future(drawing.draw(partial(duel_art.fight, self.faces, self.names, self.amount * 2, self.won), ahead=True))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user == self.players[1]:
@@ -100,7 +112,13 @@ class Duel(discord.ui.View):
     async def on_error(self, interaction: discord.Interaction, error: Exception, _):
         await interaction.client.on_slash_error(interaction, error)
 
+    def drop_film(self) -> asyncio.Future:
+        """It's 2 MB, and the library keeps old buttons for a long time."""
+        film, self.film = self.film, None
+        return film
+
     async def on_timeout(self):
+        self.drop_film().cancel()
         if self.message:
             try:
                 await self.message.edit(content="Nobody showed up. Duel cancelled.", view=None)
@@ -112,29 +130,29 @@ class Duel(discord.ui.View):
         if self.is_finished():
             return  # two quick clicks
         self.stop()
-        await interaction.response.defer()
-        show, db, (host, rival) = interaction.edit_original_response, self.games.bot.db, self.players
+        film, show, db, won, (host, rival) = self.drop_film(), Press(interaction).change, self.games.bot.db, self.won, self.players
         # Bets are only taken now, so an unanswered duel never holds anyone's coins.
         if not await db.spend(host.id, self.amount):
             return await show(content=f"{host.mention} can't cover the bet.", view=None)
         if not await db.spend(rival.id, self.amount):
             await db.earn(host.id, coins=self.amount)
             return await show(content=f"{rival.mention} can't cover the bet.", view=None)
-        won = random.randrange(2)
         await db.earn(self.players[won].id, coins=self.amount * 2)
         says = f"⚔️ {host.mention} against {rival.mention}, for **{self.amount * 2:,}** {config.COIN}"
         with suppress(discord.HTTPException, aiohttp.ClientError, OSError):  # they're paid, so the result has to come
-            await show(content=says, view=None)
+            await show(content=says, view=None)  # so they can see that it's on. The fight takes a moment to send
         await self.games.reveal(
-            show, partial(duel_art.fight, self.faces, self.names, self.amount * 2, won),
-            partial(duel_art.fought, self.faces, self.names, self.amount * 2, won),
+            show, film, partial(duel_art.fought, self.faces, self.names, self.amount * 2, won),
             f"⚔️ {self.players[won].mention} won the duel and **{self.amount * 2:,}** {config.COIN}", says=says,
         )
 
     @discord.ui.button(label="Decline", style=discord.ButtonStyle.secondary)
     async def decline(self, interaction: discord.Interaction, _):
+        if self.is_finished():
+            return  # they pressed the other one just before
         self.stop()
-        await interaction.response.edit_message(content=f"{self.players[1].mention} declined the duel.", view=None)
+        self.drop_film().cancel()
+        await Press(interaction).change(content=f"{self.players[1].mention} declined the duel.", view=None)
 
 
 class Games(commands.Cog):
@@ -146,9 +164,13 @@ class Games(commands.Cog):
     async def reveal(
         self, show, moving, still, text: str, again: dict | None = None, player=None, says: str | None = None,
     ) -> bool:
-        """Play the animation once, then swap it for the result. `says` is the text until then. False if the post is gone."""
+        """Play the animation once, then swap it for the result. `says` is the text until then. False if the post is gone.
+        `moving` draws it, or is already being drawn."""
+        def result() -> discord.File:
+            return discord.File(io.BytesIO(picture), "result.jpg")
+
         try:
-            gif, seconds = await drawing.draw(moving)
+            gif, seconds = await (drawing.need(moving) if asyncio.isfuture(moving) else drawing.draw(moving))
             await show(content=says, attachments=[discord.File(io.BytesIO(gif), "game.gif")], view=None)
             start = time.monotonic()
             picture = await drawing.draw(still)
@@ -160,11 +182,11 @@ class Games(commands.Cog):
         if view:
             view.change = show
         try:
-            await show(content=text, attachments=[discord.File(picture, "result.png")], view=view)
+            await show(content=text, attachments=[result()], view=view)
         except discord.NotFound:  # a mod deleted it
             return False
         except (aiohttp.ClientError, OSError):  # the connection dropped, so once more
-            await show(content=text, attachments=[discord.File(io.BytesIO(picture.getvalue()), "result.png")], view=view)
+            await show(content=text, attachments=[result()], view=view)
         return True
 
     async def line(self, user_id: int) -> str:
@@ -225,6 +247,9 @@ class Games(commands.Cog):
             {f"Open another for {BOX_PRICE:,}": partial(self.open_box, player)}, player,
         )
 
+    def ahead(self) -> list:
+        return [partial(game_art.flip, True), partial(game_art.flip, False), game_art.reels, game_art.unbox]
+
     # --- commands ---
     @commands.hybrid_command()
     @commands.cooldown(1, 5, commands.BucketType.user)
@@ -247,12 +272,13 @@ class Games(commands.Cog):
         if member.bot or member == ctx.author:
             raise commands.BadArgument("Pick another member.")
         await ctx.defer()
-        faces = [await p.display_avatar.replace(size=256, static_format="png").read() for p in (ctx.author, member)]
+        faces = await self.bot.get_cog("Economy").photos([ctx.author, member])
         view = Duel(self, ctx.author, member, amount, faces)
         picture = await drawing.draw(partial(duel_art.challenge, faces, view.names, view.line))
+        view.prepare()
         view.message = await ctx.send(
             f"{member.mention}, {ctx.author.mention} wants to duel for **{amount:,}** {config.COIN}. You have a minute.",
-            file=discord.File(picture, "duel.png"), view=view,
+            file=discord.File(io.BytesIO(picture), "duel.jpg"), view=view,
         )
 
 

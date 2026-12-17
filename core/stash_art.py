@@ -1,16 +1,15 @@
 """The picture for /coins: the more someone has, the better the thing it's kept in. Counting up, it gets upgraded step by step.
 Drawing is slow, so call these through core.drawing."""
-import io
 import math
 from functools import lru_cache
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
-from core.cards import WHITE, fit, png
-from core.game_art import CALM, LOSE, WIN, W, Film, face, put, rays
-from core.shop_art import GOLD, INK, icon, rounded, shade, text
+from core.cards import WHITE, jpeg
+from core.game_art import CALM, HALF, LOSE, LOST, SOFT, WIN, W, Film, between, face, place, rays, sign, small_rays
+from core.shop_art import GOLD, INK, icon, rounded, shade
 
-SOFT, BAR = (233, 224, 255), ((255, 222, 89), (250, 165, 15), (60, 26, 120))
+BAR = (255, 222, 89), (250, 165, 15), (60, 26, 120)
 STASHES = (  # from how many coins, name, picture, colors behind it
     (0, "Empty wallet", "stash/wallet", LOSE),
     (1, "Piggy bank", "stash/piggy", CALM),
@@ -28,72 +27,73 @@ def level(coins: int) -> int:
     return max(i for i, (least, *_) in enumerate(STASHES) if coins >= least)
 
 
-@lru_cache(maxsize=8)
-def shadow(path: str, size: int) -> Image.Image:
+@lru_cache(maxsize=2)
+def filling(wide: int, tall: int) -> Image.Image:
+    return shade((wide, tall), *BAR[:2])
+
+
+def bar(full: float, k: float) -> Image.Image:
+    """How far it is to the next stash."""
+    wide, tall, edge = round((W - 220) * k), round(46 * k), round(6 * k)
+    out = Image.new("RGBA", (wide + 2 * edge, tall + 2 * edge), (*INK, 0))
+    out.paste(INK, (0, 0), rounded(out.size, out.height // 2))
+    out.paste(BAR[2], (edge, edge), rounded((wide, tall), tall // 2))
+    if full > 0:
+        long = max(tall, round(wide * full))
+        out.paste(filling(wide, tall).crop((0, 0, long, tall)), (edge, edge), rounded((long, tall), tall // 2))
+    return out
+
+
+def shape(path: str, size: int) -> Image.Image:
     """The next one, but only its shape."""
     out = Image.new("RGBA", (size, size), (*INK, 0))
     out.putalpha(icon(path, size).getchannel("A"))
     return out
 
 
-def bar(page: Image.Image, at: int, full: float, missing: int) -> None:
-    """How far it is to the next stash."""
-    left, top, wide, tall = 50, 488, W - 220, 46
-    page.paste(INK, (left - 6, top - 6), rounded((wide + 12, tall + 12), 29))
-    page.paste(BAR[2], (left, top), rounded((wide, tall), 23))
-    if full > 0:
-        long = max(tall, round(wide * full))
-        page.paste(shade((long, tall), *BAR[:2]), (left, top), rounded((long, tall), 23))
-    if at + 1 < len(STASHES):
-        if at:
-            text(ImageDraw.Draw(page), left + wide // 2, top + tall // 2, f"{missing:,} more", 36, wide, WHITE, 6)
-        put(page, shadow(f"{STASHES[at + 1][2]}.png", 130), W - 92, top + 18)
-    else:
-        put(page, icon("stash/throne.png", 130), W - 92, top + 18)
+def around(who: Image.Image, name: str, at: int, k: float) -> list[tuple]:
+    """What stays the same while it's counting."""
+    size = round(130 * k)
+    after = shape(f"{STASHES[at + 1][2]}.png", size) if at + 1 < len(STASHES) else icon("stash/throne.png", size)
+    return [(who, 116, 104), (sign(name, 58, 350, WHITE, 7, k, "lm", 36), 387, 104), (after, W - 92, 506)]
 
 
-def stash(who: Image.Image, name: str, coins: int, total: int, line: str, size: float = 1, lean: float = 0, rain: float | None = None) -> Image.Image:
+def stash(coins: int, total: int, line: str, k: float, size: float = 1, lean: float = 0) -> list[tuple]:
     """coins is what it shows, total what they really have. They differ while it's counting."""
-    at, home = level(coins), STASHES[level(total)]
-    page = rays(home[3], X, Y).copy()
-    if rain is not None:
-        coin = icon("games/qcoin.png", 74)
-        for n in range(9):
-            put(page, coin, X + (n * 5 % 9 - 4) * 66, (rain * 900 + n * 271) % 700 - 60)
-    art = icon(f"{STASHES[at][2]}.png", 400)
+    at = level(coins)
+    art = icon(f"{STASHES[at][2]}.png", round(400 * k))
     if size != 1:
-        art = art.resize((round(400 * size),) * 2, Image.BILINEAR)
-    put(page, art.rotate(lean, Image.BICUBIC) if lean else art, X, Y)
-    draw = ImageDraw.Draw(page)
-    put(page, who, 116, 104)
-    words, f = fit(draw, name, 58, 350, least=36)
-    draw.text((212, 104), words, WHITE, f, anchor="lm", stroke_width=7, stroke_fill=INK)
-    text(draw, 300, 278, f"{coins:,}", 150, 490, GOLD if total else (248, 113, 113), 14)
-    text(draw, 300, 388, STASHES[at][1], 58, 490, WHITE, 8)
+        art = art.resize((round(art.width * size),) * 2, Image.BILINEAR)
     least, top = STASHES[at][0], STASHES[at + 1][0] if at + 1 < len(STASHES) else 0
-    bar(page, at, (coins - least) / (top - least) if top else 1, top - coins)
-    text(draw, W // 2, 586, line, 40, W - 60, SOFT, 6)
-    return page
+    return [
+        (art.rotate(lean, Image.BILINEAR) if lean else art, X, Y), (sign(f"{coins:,}", 150, 490, GOLD if total else LOST, 14, k), 300, 278),
+        (sign(STASHES[at][1], 58, 490, WHITE, 8, k), 300, 388), (bar((coins - least) / (top - least) if top else 1, k), W // 2 - 60, 511),
+        *([(sign(f"{top - coins:,} more", 36, W - 220, WHITE, 6, k), W // 2 - 60, 511)] if at and top and line else []),
+        *([(sign(line, 40, W - 60, SOFT, 6, k), W // 2, 586)] if line else []),
+    ]
 
 
 def count(avatar: bytes, name: str, total: int, line: str) -> tuple[bytes, float]:
-    who, best = face(avatar, 150, GOLD), level(total)
-    art = [icon(f"{s[2]}.png", 400) for s in STASHES[:best + 1]]
-    film = Film([rays(STASHES[best][3], X, Y).reduce(4)], [who, who, *art, icon("games/qcoin.png", 74)], [WHITE, SOFT, GOLD, INK, (248, 113, 113), *BAR])
+    best, who = level(total), face(avatar, 150, GOLD).reduce(2)
+    back, coin, still = small_rays(STASHES[best][3], X, Y), icon("games/qcoin.png", 37), [around(who, name, at, HALF) for at in range(best + 1)]
+    film = Film([back], [who, who, *(icon(f"{s[2]}.png", 200) for s in STASHES[:best + 1]), coin], [WHITE, SOFT, GOLD, INK, LOST, *BAR])
     if not total:  # nothing to count, so it only sobs
-        for i in range(16):
-            film.add(stash(who, name, 0, 0, line, size=1 - .03 * abs(math.sin(i * .8)), lean=4 * math.sin(i * .8)))
+        for i in range(27):
+            film.move(back, [*stash(0, 0, line, HALF, 1 - .03 * abs(math.sin(i * .48)), 4 * math.sin(i * .48)), *still[0]])
         return film.done(.3)
+    shown = 0
     for at in range(best + 1):
-        least, steps = STASHES[at][0], 10 if at == best else 5
+        least, steps = STASHES[at][0], 13 if at == best else 3
         most = total if at == best else STASHES[at + 1][0] - 1
         for i in range(steps):
-            done = (i + 1) / steps if at < best else 1 - (1 - (i + 1) / steps) ** 2  # slows down at the end
-            film.add(stash(
-                who, name, round(least + (most - least) * done), total, line if at == best and i > 5 else "",
-                size={0: 1.22, 1: 1.1}.get(i, 1) if at else 1, rain=len(film.frames) / 22))
-    return film.done(.3)
+            done, shown = (i + 1) / steps, shown + 1
+            done = done if at < best else 1 - (1 - done) ** 2  # slows down at the end
+            rain = [(coin, X + (n * 5 % 9 - 4) * 66, (shown * 44 + n * 271) % 700 - 60) for n in range(9)]
+            film.move(back, [*rain, *stash(
+                round(least + (most - least) * done), total, line if at == best and i > 7 else "", HALF, between(i, (0, 1.22), (3, 1)) if at else 1), *still[at]], 50)
+    return film.done(.5)
 
 
-def counted(avatar: bytes, name: str, total: int, line: str) -> io.BytesIO:
-    return png(stash(face(avatar, 150, GOLD), name, total, total, line))
+def counted(avatar: bytes, name: str, total: int, line: str) -> bytes:
+    at = level(total)
+    return jpeg(place(rays(STASHES[at][3], X, Y), [*stash(total, total, line, 1), *around(face(avatar, 150, GOLD), name, at, 1)]))

@@ -1,12 +1,11 @@
 """The shop's pages as pictures. Names and prices come from the shop itself, so a picture can't show an old price.
 Drawing is slow, so call these through core.drawing."""
-import io
 from functools import lru_cache
 
 from PIL import Image, ImageChops, ImageDraw
 
 from core import config
-from core.cards import WHITE, fit, png
+from core.cards import WHITE, fit, jpeg
 
 W, H, HEAD, EDGE, GAP = 1200, 1080, 350, 30, 22
 NAME, NOTE = 46, 32  # a phone shows the page at about a quarter of its size, so nothing smaller than this
@@ -14,16 +13,27 @@ ART = config.ROOT / "assets"
 INK, GOLD = (16, 6, 40), (255, 205, 40)
 
 
-@lru_cache(maxsize=12)  # about what one picture needs, because hosts have little memory
+@lru_cache(maxsize=24)  # about what one picture needs, because hosts have little memory
 def icon(path: str, size: int) -> Image.Image:
     with Image.open(ART / path) as im:
         return im.convert("RGBA").resize((size, size), Image.LANCZOS)
 
 
+@lru_cache(maxsize=32)
+def corner(radius: int) -> Image.Image:
+    """The left top one, drawn bigger first, so it's smooth."""
+    out = Image.new("L", (radius * 3, radius * 3))
+    ImageDraw.Draw(out).ellipse((0, 0, radius * 6 - 1, radius * 6 - 1), 255)
+    return out.reduce(3)
+
+
 def rounded(size: tuple[int, int], radius: int) -> Image.Image:
-    mask = Image.new("L", (size[0] * 3, size[1] * 3))
-    ImageDraw.Draw(mask).rounded_rectangle((0, 0, size[0] * 3 - 1, size[1] * 3 - 1), radius * 3, fill=255)
-    return mask.resize(size, Image.LANCZOS)
+    (wide, tall), radius = size, min(radius, size[0] // 2, size[1] // 2)
+    mask, one = Image.new("L", size, 255), corner(radius)
+    for x, turned in ((0, one), (wide - radius, one.transpose(Image.Transpose.FLIP_LEFT_RIGHT))):
+        mask.paste(turned, (x, 0))
+        mask.paste(turned.transpose(Image.Transpose.FLIP_TOP_BOTTOM), (x, tall - radius))
+    return mask
 
 
 def shade(size: tuple[int, int], top, bottom) -> Image.Image:
@@ -31,10 +41,12 @@ def shade(size: tuple[int, int], top, bottom) -> Image.Image:
     return Image.composite(Image.new("RGB", size, bottom), Image.new("RGB", size, top), Image.linear_gradient("L").resize(size))
 
 
-def text(draw, x: int, y: int, words: str, size: int, width: int, color=WHITE, edge: int | None = None) -> None:
-    """Centered on x, y."""
-    words, f = fit(draw, words, size, width)
-    draw.text((x, y), words, color, f, anchor="mm", stroke_width=max(3, f.size // 9) if edge is None else edge, stroke_fill=INK)
+def text(
+    draw, x: int, y: int, words: str, size: int, width: int, color=WHITE, edge: float | None = None, least: int = 20, anchor: str = "mm",
+) -> None:
+    """Centered on x, y, or from there with another anchor."""
+    words, f = fit(draw, words, size, width, least)
+    draw.text((x, y), words, color, f, anchor=anchor, stroke_width=max(3, f.size // 9) if edge is None else edge, stroke_fill=INK)
 
 
 def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int, coin: bool = True) -> None:
@@ -52,7 +64,7 @@ def price(page: Image.Image, x: int, y: int, amount: str, size: int, width: int,
     draw.text((left + (size + 14 if coin else 14), y), amount, INK, f, anchor="lm")
 
 
-def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> io.BytesIO:
+def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> bytes:
     """cards: picture, name, price, note, on. Two rows under the header."""
     out = shade((W, H), (46, 16, 101), (17, 6, 44))
     with Image.open(ART / "shop" / "header.png") as head:
@@ -82,4 +94,4 @@ def page(cards: list[dict], columns: int, glow: tuple[int, int, int]) -> io.Byte
             text(draw, middle, y + 188, card["name"], NAME, wide - 30)
             text(draw, middle, y + 230, card["note"], NOTE, wide - 30, (221, 206, 255), 4)
             price(out, middle, y + 282, card["price"], 42, wide - 30, card["on"])
-    return png(out)
+    return jpeg(out)

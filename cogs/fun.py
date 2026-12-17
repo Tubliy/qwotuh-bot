@@ -27,6 +27,9 @@ class Fun(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
 
+    def ahead(self) -> list:
+        return [partial(ball_art.shake, answer, mood) for mood, answer in ANSWERS]
+
     @commands.hybrid_command()
     @app_commands.choices(choice=[app_commands.Choice(name=c.title(), value=c) for c in BEATS])
     async def rps(self, ctx, choice: str):

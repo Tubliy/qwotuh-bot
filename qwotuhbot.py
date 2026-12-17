@@ -6,7 +6,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import config
+from core import config, drawing
+from core.answer import Context
 from core.db import Database
 
 COGS = (
@@ -72,6 +73,9 @@ class QwotuhBot(commands.Bot):
         except discord.Forbidden:
             raise SystemExit(f"Can't reach server {config.GUILD_ID}. Check GUILD_ID, and that the bot was added there.")
 
+    async def get_context(self, origin, /, *, cls=Context):
+        return await super().get_context(origin, cls=cls)
+
     async def on_message(self, message: discord.Message):
         """Slash commands only, so messages are never read as commands."""
 
@@ -126,6 +130,16 @@ class QwotuhBot(commands.Bot):
             activity=discord.Activity(type=discord.ActivityType.watching, name="for the next stream | /help")
         )
         await self.make_profile()
+        await self.draw_ahead()
+
+    async def draw_ahead(self) -> None:
+        """The animations that are always the same, so nobody has to wait for them. They're kept, so it's only work the first time."""
+        for cog in list(self.cogs.values()):
+            for picture in getattr(cog, "ahead", list)():
+                try:
+                    await drawing.draw(picture, ahead=True)
+                except Exception:  # then it's tried again when someone needs it
+                    log.warning("Not drawn ahead: %s", picture, exc_info=True)
 
     async def on_command_error(self, ctx: commands.Context, error: Exception):
         while (inner := getattr(error, "original", None)) is not None:
@@ -148,11 +162,11 @@ class QwotuhBot(commands.Bot):
         if text is None:
             log.error("Slash command failed", exc_info=error)
             text = "Something broke on my side. It's been logged."
-        send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-        try:
-            await send(text, ephemeral=True)
-        except discord.HTTPException:
-            pass
+        for send in (interaction.response.send_message, interaction.followup.send):  # the first only works if nothing was answered yet
+            try:
+                return await send(text, ephemeral=True)
+            except (discord.HTTPException, discord.InteractionResponded):
+                pass
 
     async def close(self):
         await super().close()
@@ -163,6 +177,7 @@ def main():
     if not config.TOKEN:
         raise SystemExit("Set DISCORD_TOKEN in the host's settings, or copy .env.example to .env and fill it in.")
     discord.utils.setup_logging(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # or every look at TikTok fills a line, and hosts keep only the last few hundred
     log.info("Saving data in %s", config.DATA_DIR)
     QwotuhBot().run(config.TOKEN, log_handler=None)
 

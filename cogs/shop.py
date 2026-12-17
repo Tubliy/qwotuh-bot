@@ -18,6 +18,7 @@ from cogs.games import BOX_PRICE, box_odds, stage
 from cogs.moderation import Moderation
 from cogs.welcome import kept_roles
 from core import config, drawing, lookup, shop_art
+from core.answer import Press
 from core.blueprint import ROLES
 from core.live import IDLE
 
@@ -258,6 +259,11 @@ class Shop(commands.Cog):
         self.expire.cancel()
         self.bot.remove_dynamic_items(ShopButton)
 
+    @commands.Cog.listener()
+    async def on_ready(self):
+        for tab in TABS:  # so nobody has to wait for them
+            await self.picture(tab)
+
     async def off(self) -> list[str]:
         """What can't be bought right now."""
         return await self.bot.db.get("shop_off", OFF_AT_FIRST)
@@ -286,8 +292,8 @@ class Shop(commands.Cog):
                     "price": "Not right now" if key in off else f"{ITEMS[key].price:,}",
                 } for key in SHELF[tab]]
             page = await drawing.draw(partial(shop_art.page, cards, 5 if tab == "prestige" else 3, TABS[tab][1]))
-            self.drawn[tab] = off, page.getvalue()
-        return discord.File(io.BytesIO(self.drawn[tab][1]), "shop.png")
+            self.drawn[tab] = off, page
+        return discord.File(io.BytesIO(self.drawn[tab][1]), "shop.jpg")
 
     def next_rank(self, member: discord.Member) -> int:
         """The first prestige they don't have, 11 if that's none."""
@@ -318,12 +324,13 @@ class Shop(commands.Cog):
             "and with gifts on the live. Run `/link` once so the live counts too.")}
 
     async def turn_to(self, interaction: discord.Interaction, tab: str) -> None:
-        if theirs(interaction):
-            await interaction.response.defer()
-            return await interaction.edit_original_response(
-                **await self.counter(interaction.user, tab), attachments=[await self.picture(tab)])
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        await interaction.followup.send(**await self.counter(interaction.user, tab), file=await self.picture(tab), ephemeral=True)
+        mine = theirs(interaction)
+        press = Press(interaction, says=not mine)
+        page, picture = await self.counter(interaction.user, tab), await self.picture(tab)
+        if mine:
+            await press.change(**page, attachments=[picture])
+        else:
+            await press.say(**page, file=picture)
 
     # --- buying ---
     async def pick(self, interaction: discord.Interaction, key: str) -> None:

@@ -1,10 +1,8 @@
 """The picture for /socials: a card for each place he's on, with his TikTok numbers and a sign when he's live.
 Drawing is slow, so call it through core.drawing."""
-import io
-
 from PIL import Image, ImageDraw
 
-from core.cards import WHITE, fit, png
+from core.cards import WHITE, fit, jpeg
 from core.game_art import put
 from core.shop_art import ART, INK, icon, rounded, shade
 
@@ -24,7 +22,7 @@ def short(n: int) -> str:
     return str(n)
 
 
-def socials(fans: dict, live: list[str]) -> io.BytesIO:
+def socials(fans: dict, live: list[str]) -> bytes:
     """fans: followers and likes on TikTok, or empty when they aren't known. live: where he's streaming now."""
     with Image.open(ART / "social" / "scene.png") as scene:
         page = scene.convert("RGB")
@@ -46,4 +44,4 @@ def socials(fans: dict, live: list[str]) -> io.BytesIO:
             page.paste(INK, (LEFT + WIDE - 176, y + 16), rounded((156, 62), 31))
             page.paste((239, 30, 60), (LEFT + WIDE - 171, y + 21), rounded((146, 52), 26))
             draw.text((LEFT + WIDE - 98, y + 47), "LIVE", WHITE, fit(draw, "LIVE", 40, 120)[1], anchor="mm")
-    return png(page)
+    return jpeg(page)

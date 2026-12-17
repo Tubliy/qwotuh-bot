@@ -15,6 +15,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core import cards, config, drawing, game_art, lookup
+from core.answer import Press
 from core.live import IDLE
 
 log = logging.getLogger("drops")
@@ -58,27 +59,27 @@ class Grab(discord.ui.View):
 
     @discord.ui.button(label="Grab it", style=discord.ButtonStyle.success, custom_id="drop:grab")
     async def grab(self, interaction: discord.Interaction, _):
-        await interaction.response.defer()
+        press = Press(interaction)
         drops, db = interaction.client.get_cog("Drops"), interaction.client.db
         async with drops.lock:  # a drop that was only just posted may not be saved yet
             drop = await db.get("drop")
             if not drop or drop["message"] != interaction.message.id or drop["ends"] <= time.time():
-                return await interaction.followup.send("That one's gone.", ephemeral=True)  # also if the winner taps twice
+                return await press.say("That one's gone.")  # also if the winner taps twice
             if drop["kind"] != "group":
                 await db.pay_drop([interaction.user.id])
             elif interaction.user.id in drop["people"]:
-                return await interaction.followup.send("You're in. Wait for it to open.", ephemeral=True)
+                return await press.say("You're in. Wait for it to open.")
             else:
-                await drops.join(interaction, drop)
+                await drops.join(press, drop)
         if drop["kind"] == "group":
             return await drops.wait(drop)
         shown = False
         try:
-            shown = await drops.open(interaction, drop)
+            shown = await drops.open(press, drop)
         except LOST as e:
             log.warning("Winner not shown: %s", e)
         if not shown:  # a mod deleted it meanwhile, but the coins are paid
-            await interaction.followup.send(f"You got **{drop['coins']:,}** {config.COIN}", ephemeral=True)
+            await press.say(f"You got **{drop['coins']:,}** {config.COIN}")
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, _):
         await interaction.client.on_slash_error(interaction, error)
@@ -162,35 +163,39 @@ class Drops(commands.Cog):
                 raise
             return True
 
-    async def open(self, interaction: discord.Interaction, drop: dict) -> bool:
+    async def open(self, press: Press, drop: dict) -> bool:
         """Show who got it and what was inside. The coins are already theirs. False if the post is gone."""
-        member, kind, name = interaction.user, drop["kind"], KINDS[drop["kind"]].name
-        show = interaction.edit_original_response
-        got = f"{member.mention} grabbed the {name}!"
+        member, name = press.interaction.user, KINDS[drop["kind"]].name
+        got, line = f"{member.mention} grabbed the {name}!", f"{cards.printable(member.display_name, member.name)} got it first"
+        return await self.reveal(
+            press.change, drop, [member], line, drop["coins"], got, f"There were **{drop['coins']:,}** {config.COIN} inside.")
+
+    async def reveal(self, show, drop: dict, members: list, line: str, amount: int, says: str, text: str) -> bool:
+        async def film():
+            nonlocal photos
+            photos = await self.bot.get_cog("Economy").photos(members)
+            return await drawing.draw(partial(game_art.opening, drop["kind"], photos, line, amount))
+
+        photos, moving = [], asyncio.ensure_future(film())
         with suppress(*LOST):  # the result still has to come
-            await show(content=got, view=None)  # at once, so nobody keeps pressing while the pictures are drawn
-        won = kind, await self.photos([member]), f"{cards.printable(member.display_name, member.name)} got it first", drop["coins"]
-        return await self.reveal(show, won, f"{got} There were **{drop['coins']:,}** {config.COIN} inside.", got)
-
-    async def photos(self, members: list) -> list[bytes]:
-        economy, coin = self.bot.get_cog("Economy"), (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
-        return [photo or coin for _, photo in await asyncio.gather(*(economy.photo(m) for m in members))]
-
-    async def reveal(self, show, won: tuple, text: str, says: str) -> bool:
+            await show(content=says, view=None)  # at once, so nobody keeps pressing while it's being drawn
         return await self.bot.get_cog("Games").reveal(
-            show, partial(game_art.opening, *won), partial(game_art.grabbed, *won), text, says=says)
+            show, moving, lambda: game_art.grabbed(drop["kind"], photos, line, amount), f"{says} {text}", says=says)
+
+    def ahead(self) -> list:
+        return [partial(game_art.fall, kind, drop.name) for kind, drop in KINDS.items()]
 
     # --- group chests ---
-    async def join(self, interaction: discord.Interaction, drop: dict) -> None:
+    async def join(self, press: Press, drop: dict) -> None:
         """One more in on it. The first one starts the clock."""
         if not drop["people"]:
             drop["ends"] = time.time() + SHARE
-        drop["people"].append(interaction.user.id)
+        drop["people"].append(press.interaction.user.id)
         await self.bot.db.set("drop", drop)
         try:
-            await interaction.edit_original_response(
+            await press.change(
                 content=f"**A group chest dropped!** Press to get a share. Opens <t:{int(drop['ends'])}:R>.\nIn: {crowd(drop['people'])}")
-        except discord.HTTPException as e:
+        except LOST as e:  # they're in, so the clock has to start
             log.warning("Group chest not updated: %s", e)
 
     async def wait(self, drop: dict) -> None:
@@ -210,9 +215,7 @@ class Drops(commands.Cog):
         here = [m for u in people if (m := self.bot.home.get_member(u))][:game_art.SHOWN]
         line = f"{len(people)} people share {drop['coins']:,}" if len(people) > 1 else "Nobody else showed up"
         try:
-            with suppress(*LOST):
-                await message.edit(content=got, view=None)
-            await self.reveal(message.edit, ("group", await self.photos(here), line, share), f"{got} They got {each}.", got)
+            await self.reveal(message.edit, drop, here, line, share, got, f"They got {each}.")
         except LOST as e:  # the coins are paid anyway
             log.warning("Group chest not shown: %s", e)
 

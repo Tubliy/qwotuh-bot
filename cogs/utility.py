@@ -109,7 +109,7 @@ class Utility(commands.Cog):
             ("All links", "https://linktr.ee/qwotuh"),
         ):
             view.add_item(discord.ui.Button(label=label, url=url))
-        await ctx.send(file=discord.File(picture, "socials.png"), view=view)
+        await ctx.send(file=discord.File(io.BytesIO(picture), "socials.jpg"), view=view)
 
     @commands.hybrid_command()
     async def userinfo(self, ctx, member: discord.Member = None):

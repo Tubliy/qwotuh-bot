@@ -1,10 +1,9 @@
 """The leaderboard as a picture: three big cards, then two columns. Drawing is slow, so call it through core.drawing."""
-import io
 from functools import lru_cache
 
 from PIL import Image, ImageDraw
 
-from core.cards import WHITE, fit, png, write
+from core.cards import WHITE, fit, jpeg, write
 from core.game_art import face
 from core.shop_art import ART, EDGE, GAP, GOLD, HEAD, INK, W, icon, price, rounded, shade, text
 
@@ -30,7 +29,7 @@ def name(draw, x: int, y: int, who: dict, size: int, width: int, anchor: str) ->
     draw.text((x, y), words, WHITE, f, anchor=anchor, stroke_width=4, stroke_fill=INK)
 
 
-def board(people: list[dict], coins: bool) -> io.BytesIO:
+def board(people: list[dict], coins: bool) -> bytes:
     """people: place, name, avatar, value, me. The first three get the big cards."""
     rest = people[3:]
     top = HEAD + EDGE
@@ -69,4 +68,4 @@ def board(people: list[dict], coins: bool) -> io.BytesIO:
             coin = icon("games/qcoin.png", 32)
             out.paste(coin, (x + 196, y + 56), coin)
         write(draw, (x + (236 if coins else 196), y + 55), who["value"], 30, HALF - 260, GOLD)
-    return png(out)
+    return jpeg(out)
