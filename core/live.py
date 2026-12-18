@@ -24,7 +24,7 @@ BREAK = 4 * 3600  # back within this long = still the same day, also when it goe
 MORNING = 11 * 3600  # 6 AM for him, in UTC. A stream before it belongs to the night before
 
 IDLE = {"active": False, "platforms": [], "message": None, "channel": None, "started": 0, "ended": 0, "misses": 0,
-        "seen": 0, "manual": False, "peak": 0, "title": "", "day": 0}
+        "seen": 0, "manual": False, "peak": 0, "title": "", "day": 0, "cover": False, "look": ""}
 
 
 def same_day(day: float, started: float, ended: float) -> bool:

@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.games import stage
-from core import ball_art, config
+from core import ball_art, config, pp_art
 
 BEATS = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
 ANSWERS = (
@@ -28,7 +28,7 @@ class Fun(commands.Cog):
         self.bot = bot
 
     def ahead(self) -> list:
-        return [partial(ball_art.shake, answer, mood) for mood, answer in ANSWERS]
+        return [*(partial(ball_art.shake, answer, mood) for mood, answer in ANSWERS), *(partial(pp_art.measure, n) for n in range(1, pp_art.MOST + 1))]
 
     @commands.hybrid_command()
     @app_commands.choices(choice=[app_commands.Choice(name=c.title(), value=c) for c in BEATS])
@@ -59,9 +59,17 @@ class Fun(commands.Cog):
             stage(quiet), partial(ball_art.shake, answer, mood), partial(ball_art.shaken, answer, mood), f"{asked}\n🎱 {answer}.", says=asked)
 
     @commands.hybrid_command()
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def ppsize(self, ctx, member: discord.Member = None):
         """A very scientific measurement."""
-        await ctx.send(f"{(member or ctx.author).mention}: 8{'=' * random.randint(1, 12)}D")
+        member = member or ctx.author
+        await ctx.defer()
+        n = random.randint(1, pp_art.MOST)
+        [avatar] = await self.bot.get_cog("Economy").photos([member])
+        only_them = partial(ctx.send, allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member]))
+        await self.bot.get_cog("Games").reveal(
+            stage(only_them), partial(pp_art.measure, n), partial(pp_art.measured, n, avatar),
+            f"{member.mention}: 8{'=' * n}D **{pp_art.VERDICTS[n - 1][0]}**", says=f"Measuring {member.mention}...")
 
     @commands.hybrid_command()
     @commands.cooldown(1, 5, commands.BucketType.user)

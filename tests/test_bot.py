@@ -41,7 +41,7 @@ from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, Sho
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
-from core import answer, ball_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, shop_art, social_art, stash_art
+from core import answer, ball_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, pp_art, shop_art, social_art, stash_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
 from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, TikTok, read_avatar, read_fans, read_room, read_videos, step
@@ -170,33 +170,251 @@ def test_reads_title_cover_and_viewers_from_tiktok():
 
 def test_alert_uses_tiktok_details_and_closes_clean():
     async def go():
-        db = await memory_db()
-        message = MagicMock(edit=AsyncMock())
-        channel = MagicMock(id=5, send=AsyncMock(return_value=NS(id=9)))
-        channel.name = "live-now"
-        channel.get_partial_message.return_value = message
-        guild = MagicMock(text_channels=[channel], roles=[])
-        guild.get_channel.return_value = channel
-        cog = Live(NS(db=db, home=guild))
-        began = int(time.time()) - 600
-        cog.tiktok = NS(stream={"title": "Ranked grind", "cover": "x", "viewers": 50, "started": began})
-        cog.twitch = NS(stream={})
-        cog.cover = AsyncMock(return_value=MagicMock())
-        assert await cog.apply(ON) == "announce"
-        embed = channel.send.call_args.kwargs["embed"]
-        assert embed.title == "Ranked grind" and embed.image.url == "attachment://live.jpg"
-        assert (await db.get("live"))["started"] == began
-        cog.tiktok.stream["viewers"], cog.edited = 80, 0
-        await cog.apply(ON)  # refreshes the viewer count on the same post
-        assert message.edit.call_args.kwargs["embed"].fields[0].value == "80" and channel.send.call_count == 1
-        cog.tiktok.stream = {}
-        for _ in range(MISSES_TO_END):
-            action = await cog.apply(OFF)
-        assert action == "end"
-        last = message.edit.call_args.kwargs
-        assert last["attachments"] == [] and [f.value for f in last["embed"].fields] == ["Ranked grind", "80"]
-        await db.close()
+        async with fresh_db() as db:
+            message = MagicMock(edit=AsyncMock())
+            channel = MagicMock(id=5, send=AsyncMock(return_value=NS(id=9)))
+            channel.name = "live-now"
+            channel.get_partial_message.return_value = message
+            guild = MagicMock(text_channels=[channel], roles=[])
+            guild.get_channel.return_value = channel
+            cog = Live(NS(db=db, home=guild))
+            began = int(time.time()) - 600
+            cog.tiktok = NS(stream={"title": "Ranked grind", "cover": "x", "viewers": 50, "started": began})
+            cog.twitch = NS(stream={})
+            cog.cover = AsyncMock(return_value=MagicMock())
+            assert await cog.apply(ON) == "announce"
+            embed = channel.send.call_args.kwargs["embed"]
+            assert embed.title == "Ranked grind" and embed.image.url == "attachment://live.gif" and embed.thumbnail.url == "attachment://live.jpg"
+            assert [f.filename for f in channel.send.call_args.kwargs["files"]][0] == "live.gif" and len(channel.send.call_args.kwargs["files"]) == 2
+            assert (await db.get("live"))["started"] == began
+            cog.tiktok.stream["viewers"], cog.edited = 80, 0
+            await cog.apply(ON)  # refreshes the viewer count on the same post
+            assert message.edit.call_args.kwargs["embed"].fields[0].value == "80" and channel.send.call_count == 1
+            cog.tiktok.stream = {}
+            for _ in range(MISSES_TO_END):
+                action = await cog.apply(OFF)
+            assert action == "end"
+            last = message.edit.call_args.kwargs
+            assert [f.filename for f in last["attachments"]] == ["ended.gif"] and [f.value for f in last["embed"].fields] == ["Ranked grind", "80"]
+            assert last["embed"].image.url == "attachment://ended.gif" and last["embed"].description == "Live for 0h 10m." and last["embed"].thumbnail.url is None
     asyncio.run(go())
+
+
+@contextlib.asynccontextmanager
+async def fresh_db():
+    """A test that fails halfway still closes its database, or the run never ends."""
+    db = await memory_db()
+    try:
+        yield db
+    finally:
+        await db.close()
+
+
+def his_post(ago, text="@everyone I'm live!", everyone=True, roles=(), by=None):
+    return NS(
+        author=NS(id=by or config.STREAMER_ID), created_at=dt.datetime.fromtimestamp(time.time() - ago, dt.timezone.utc),
+        content=text, mention_everyone=everyone, raw_role_mentions=list(roles),
+    )
+
+
+def alert_with(posts, fail=None):
+    """What the live alert sends, when these are the newest posts in #announcements. The stream began ten minutes ago."""
+    async def go():
+        async with fresh_db() as db:
+
+            async def history(limit):
+                if fail:
+                    raise fail
+                for post in posts[:limit]:
+                    yield post
+
+            async def quiet(limit):
+                return
+                yield
+
+            announcements = named("announcements", id=4, history=history)
+            live = named("live-now", id=5, send=AsyncMock(return_value=NS(id=9)), history=quiet)
+            pings = named("Live Pings", id=3, mention="<@&3>")
+            cog = Live(NS(db=db, home=MagicMock(text_channels=[announcements, live], roles=[pings])))
+            cog.tiktok, cog.twitch, cog.cover = NS(stream={"started": time.time() - 600}), NS(stream={}), AsyncMock(return_value=None)
+            assert await cog.apply(ON) == "announce"
+            return live.send.call_args.kwargs
+    return asyncio.run(go())
+
+
+def test_alert_pings_everyone_and_the_role():
+    sent = alert_with([his_post(86400, by=5)])
+    assert sent["content"] == f"@everyone <@&3> **{config.TIKTOK_USER} went live!**"
+    assert sent["allowed_mentions"].everyone is True and sent["allowed_mentions"].roles is True
+
+
+def test_alert_doesnt_ping_everyone_again_when_he_did():
+    sent = alert_with([his_post(120)])
+    assert sent["content"] == f"<@&3> **{config.TIKTOK_USER} went live!**"  # people who muted everyone still hear about it
+    assert sent["allowed_mentions"].everyone is False and sent["allowed_mentions"].roles is True
+    sent = alert_with([his_post(120, "@everyone @Live Pings", roles=[3])])
+    assert sent["content"] == f"**{config.TIKTOK_USER} went live!**"
+    assert sent["allowed_mentions"].everyone is False and sent["allowed_mentions"].roles is False
+    assert "@everyone" not in alert_with([his_post(1700)])["content"]  # a bit before the stream began
+
+
+@pytest.mark.parametrize("posts", [
+    [his_post(120, by=1)],  # someone else
+    [his_post(1900)],  # long before it began
+    [his_post(3 * 3600)],
+    [his_post(120, "@here I'm live", everyone=True)],  # that only reaches the ones who are online
+    [his_post(120, "starting soon", everyone=False)],
+    [],
+])
+def test_alert_still_pings_everyone_otherwise(posts):
+    assert alert_with(posts)["content"].startswith("@everyone ")
+
+
+def test_alert_pings_when_it_cant_see_the_announcements():
+    for fail in (discord.Forbidden(MagicMock(status=403, reason=""), ""), asyncio.TimeoutError(), RuntimeError("x")):
+        assert alert_with([his_post(60)], fail)["content"].startswith("@everyone ")
+
+
+def test_alert_doesnt_wait_for_a_channel_that_wont_answer():
+    async def go():
+        async with fresh_db() as db:
+
+            async def stuck(limit):
+                await asyncio.sleep(60)
+                yield
+
+            live = named("live-now", id=5, send=AsyncMock(return_value=NS(id=9)), history=stuck)
+            cog = Live(NS(db=db, home=MagicMock(text_channels=[live], roles=[])))
+            cog.tiktok, cog.twitch, cog.cover = NS(stream={}), NS(stream={}), AsyncMock(return_value=None)
+            with patch("cogs.live.LOOK_FOR", .05):
+                assert await cog.apply(ON) == "announce"
+            assert live.send.call_args.kwargs["content"].startswith("@everyone ")
+    asyncio.run(go())
+
+
+def test_alert_keeps_what_it_read_before_something_went_wrong():
+    async def go():
+        async with fresh_db() as db:
+
+            async def mine(limit):
+                yield his_post(60)
+
+            async def stuck(limit):
+                await asyncio.sleep(60)
+                yield
+
+            announcements = named("announcements", id=4, history=mine)
+            live = named("live-now", id=5, send=AsyncMock(return_value=NS(id=9)), history=stuck)
+            cog = Live(NS(db=db, home=MagicMock(text_channels=[announcements, live], roles=[])))
+            cog.tiktok, cog.twitch, cog.cover = NS(stream={}), NS(stream={}), AsyncMock(return_value=None)
+            with patch("cogs.live.LOOK_FOR", .05):
+                assert await cog.apply(ON) == "announce"
+            assert "@everyone" not in live.send.call_args.kwargs["content"]
+    asyncio.run(go())
+
+
+def post_with_message():
+    channel = named("live-now", id=5, send=AsyncMock(return_value=NS(id=9)))
+    channel.get_partial_message.return_value = MagicMock(edit=AsyncMock())
+    guild = MagicMock(text_channels=[channel], roles=[])
+    guild.get_channel.return_value = channel
+    return channel, guild
+
+
+def test_post_has_the_right_animation_through_a_whole_stream():
+    async def go():
+        async with fresh_db() as db:
+            channel, guild = post_with_message()
+            edit = channel.get_partial_message.return_value.edit
+            cog = Live(NS(db=db, home=guild))
+            cog.tiktok, cog.twitch, cog.cover = NS(stream={"title": "x", "started": time.time() - 60}), NS(stream={}), AsyncMock(return_value=None)
+            assert await cog.apply(ON) == "announce"
+            sent = channel.send.call_args.kwargs
+            assert [f.filename for f in sent["files"]] == ["live.gif"] and sent["embed"].image.url == "attachment://live.gif"
+            cog.edited = 0
+            await cog.apply(ON)  # the viewer count: the picture is already there
+            assert "attachments" not in edit.call_args.kwargs and edit.call_args.kwargs["embed"].image.url == "attachment://live.gif"
+            for _ in range(MISSES_TO_END):
+                await cog.apply(OFF)
+            assert [f.filename for f in edit.call_args.kwargs["attachments"]] == ["ended.gif"] and edit.call_args.kwargs["view"] is None
+            assert await cog.apply(ON) == "resume"  # back after a short drop: the same post, with its own picture again
+            assert [f.filename for f in edit.call_args.kwargs["attachments"]] == ["live.gif"]
+            assert edit.call_args.kwargs["embed"].image.url == "attachment://live.gif" and edit.call_args.kwargs["embed"].title == "x"
+            cog.edited = 0
+            await cog.apply(ON)
+            assert "attachments" not in edit.call_args.kwargs
+            assert channel.send.call_count == 1
+    asyncio.run(go())
+
+
+def test_post_from_before_the_animation_gets_it_without_a_missing_picture():
+    async def go():
+        async with fresh_db() as db:
+            channel, guild = post_with_message()
+            edit = channel.get_partial_message.return_value.edit
+            old = {**IDLE, "active": True, "platforms": ["tiktok"], "message": 9, "channel": 5, "started": time.time() - 900, "seen": time.time() - 60, "cover": True}
+            del old["look"]  # what the last version saved
+            await db.set("live", old)
+            cog = Live(NS(db=db, home=guild))
+            cog.tiktok, cog.twitch = NS(stream={"title": "x"}), NS(stream={})
+            await cog.apply(ON)
+            edit.assert_called_once()
+            assert [f.filename for f in edit.call_args.kwargs["attachments"]] == ["live.gif"] and edit.call_args.kwargs["embed"].thumbnail.url is None
+    asyncio.run(go())
+
+
+def test_alert_goes_out_without_its_animation(tmp_path):
+    async def go():
+        async with fresh_db() as db:
+            channel, guild = post_with_message()
+            cog = Live(NS(db=db, home=guild))
+            cog.tiktok, cog.twitch = NS(stream={"cover": "x"}), NS(stream={})
+            cog.cover = AsyncMock(return_value=discord.File(io.BytesIO(b"x"), "live.jpg"))
+            with patch("cogs.live.ART", tmp_path):
+                assert await cog.apply(ON) == "announce"
+            sent = channel.send.call_args.kwargs
+            assert [f.filename for f in sent["files"]] == ["live.jpg"] and sent["embed"].image.url == "attachment://live.jpg"  # the stream's own picture, as before
+            cog.cover = AsyncMock(return_value=None)
+            await db.set("live", {**IDLE})
+            with patch("cogs.live.ART", tmp_path):
+                assert await cog.apply(ON) == "announce"
+            assert channel.send.call_args.kwargs["files"] is discord.utils.MISSING  # nothing to attach at all
+            for _ in range(MISSES_TO_END):
+                with patch("cogs.live.ART", tmp_path):
+                    await cog.apply(OFF)
+            assert channel.get_partial_message.return_value.edit.call_args.kwargs["attachments"] == []
+    asyncio.run(go())
+
+
+def test_post_keeps_its_cover_when_the_animation_is_missing_at_a_refresh(tmp_path):
+    async def go():
+        async with fresh_db() as db:
+            channel, guild = post_with_message()
+            edit = channel.get_partial_message.return_value.edit
+            cog = Live(NS(db=db, home=guild))
+            cog.tiktok, cog.twitch = NS(stream={"cover": "x"}), NS(stream={})
+            cog.cover = AsyncMock(return_value=discord.File(io.BytesIO(b"x"), "live.jpg"))
+            with patch("cogs.live.ART", tmp_path):
+                assert await cog.apply(ON) == "announce"
+                for _ in range(2):
+                    cog.edited = 0
+                    await cog.apply(ON)
+                    assert "attachments" not in edit.call_args.kwargs and edit.call_args.kwargs["embed"].image.url == "attachment://live.jpg"
+            assert (await db.get("live"))["cover"] is True
+            cog.edited = 0
+            await cog.apply(ON)  # the file is back: the post gets its animation, and the cover goes
+            assert [f.filename for f in edit.call_args.kwargs["attachments"]] == ["live.gif"]
+    asyncio.run(go())
+
+
+def test_animations_are_there_and_play_once():
+    for name in ("live", "ended"):
+        file = config.ROOT / "assets" / "live" / f"{name}.gif"
+        with Image.open(file) as gif:
+            assert gif.size == (560, 315) and gif.n_frames > 20 and "loop" not in gif.info  # no loop setting: plays once
+            gif.seek(gif.n_frames - 1)
+            assert gif.info["duration"] >= 3000  # and stays on the last picture
+        assert file.stat().st_size < 2_500_000  # a phone has to load it
 
 
 # --- TikTok gifts ---
@@ -1314,6 +1532,86 @@ def test_8ball():
         assert first["allowed_mentions"].to_dict() == {"parse": []}  # nobody gets pinged through the bot
         await db.close()
     asyncio.run(go())
+
+
+def test_ppsize():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, other = ShopMember(guild, 1), ShopMember(guild, 2)
+        cogs = {"Economy": NS(photos=AsyncMock(return_value=[QCOIN_BYTES()])), "Games": shop.bot.get_cog("Games")}
+        bot = NS(get_cog=cogs.get)
+        sent = NS(edit=AsyncMock())
+        ctx = NS(defer=AsyncMock(), send=AsyncMock(return_value=sent), author=member)
+        for n in (1, 7, 12):
+            with quick(), patch("random.randint", return_value=n) as rolled, patch("cogs.fun.pp_art.measured", wraps=pp_art.measured) as drew:
+                await Fun.ppsize.callback(Fun(bot), ctx, other)
+            assert rolled.call_args.args == (1, pp_art.MOST) and drew.call_args.args == (n, QCOIN_BYTES())  # their face on it
+            first, end = ctx.send.await_args.kwargs, sent.edit.await_args.kwargs
+            assert first["content"] == f"Measuring {other.mention}..." and [f.filename for f in first["files"]] == ["game.gif"]
+            assert first["allowed_mentions"].users == [other] and first["allowed_mentions"].everyone is False and first["allowed_mentions"].roles is False
+            assert end["content"] == f"{other.mention}: 8{'=' * n}D **{pp_art.VERDICTS[n - 1][0]}**" and [f.filename for f in end["attachments"]] == ["result.jpg"]
+            assert cogs["Economy"].photos.await_args.args == ([other],)  # whose face goes on it
+        await Fun.ppsize.callback(Fun(bot), ctx)
+        assert cogs["Economy"].photos.await_args.args == ([member],) and member.mention in ctx.send.await_args.kwargs["content"]
+        assert ctx.defer.await_count == 4 and Fun.ppsize._buckets._cooldown  # it draws, so not too often
+        await db.close()
+    asyncio.run(go())
+
+
+def QCOIN_BYTES() -> bytes:
+    return (config.ROOT / "assets" / "games" / "qcoin.png").read_bytes()
+
+
+@pytest.mark.parametrize("n", range(1, pp_art.MOST + 1))
+def test_ppsize_pictures(n):
+    data, seconds = pp_art.measure(n)
+    moving = Image.open(io.BytesIO(data))
+    assert moving.size == (560, 315) and "loop" not in moving.info and len(data) < 400_000 and 2 < seconds < 4.5
+    moving.seek(moving.n_frames - 1)
+    still = Image.open(io.BytesIO(pp_art.measured(n, None)))
+    assert still.size == (1120, 630)
+    apart = ImageChops.difference(moving.convert("RGB"), still.convert("RGB").reduce(2)).convert("L")
+    assert ImageStat.Stat(apart).mean[0] < 8 and apart.resize((14, 8), Image.BOX).getextrema()[1] < 50  # it ends on the same picture, everywhere
+    mine = Image.open(io.BytesIO(pp_art.measured(n, QCOIN_BYTES()))).convert("RGB")
+    face = ImageChops.difference(mine, still.convert("RGB")).getbbox()
+    assert face and face[2] < 200 and face[3] < 180  # their face is in the corner, and nothing else changed
+    headline, line = pp_art.VERDICTS[n - 1]
+    assert game_art.sign(headline, 104, game_art.W - 80, (255, 255, 255), 12, 1).width < 1150  # fits on one line, big
+    assert len(pp_art.VERDICTS) == pp_art.MOST and len({h for h, _ in pp_art.VERDICTS}) == pp_art.MOST
+
+
+@pytest.mark.parametrize("n", range(2, pp_art.MOST + 1))  # a 1 gets smaller at the end
+def test_ppsize_picture_says_what_the_text_says(n):
+    back, art, _ = pp_art.scene(n, pp_art.times(n)["end"], 1)
+    at = [x for one, x, _ in art if one is pp_art.letter("=", 1)]
+    assert len(at) == n and all(round(b - a, 6) == pp_art.PITCH for a, b in zip(at, at[1:]))  # one = for each, a mark apart
+    verdict = game_art.sign(pp_art.VERDICTS[n - 1][0], 104, game_art.W - 80, pp_art.mood(n)[1], 12, 1)
+    assert any(one is verdict for one, _, _ in art) and back == ("lose" if n <= 3 else "win" if n >= 9 else "calm")
+
+
+def test_ppsize_glass_keeps_its_colors():
+    """A GIF has 256 colors. The room seen through the glass has its own, or the glass changes color when the picture comes."""
+    data, _ = pp_art.measure(1)
+    moving = Image.open(io.BytesIO(data))
+    moving.seek(moving.n_frames - 1)
+    still = Image.open(io.BytesIO(pp_art.measured(1, None))).convert("RGB").reduce(2)
+    x, y = (round(v / 2) for v in pp_art.scene(1, pp_art.times(1)["end"], 1)[2])
+    for box in ((x - 30, y + 26, x + 30, y + 34), (x + 40, y + 40, x + 70, y + 60)):  # the room under the 8=D in the glass, and the handle
+        apart = ImageChops.difference(moving.convert("RGB").crop(box), still.crop(box))
+        assert max(ImageStat.Stat(apart).mean) < 6
+
+
+def test_ppsize_jokes_show():
+    """A 1 shrinks and gets the magnifying glass, and a 12 makes the ruler fall off. The rest keep the ruler, with no glass."""
+    for n in range(1, pp_art.MOST + 1):
+        end = pp_art.times(n)["end"]
+        _, art, lens = pp_art.scene(n, end, 1)
+        rulers = [one for one in art if one[0].size == pp_art.ruler(0, 1).size]
+        assert (lens is not None) == (n == 1) and (not rulers) == (n == pp_art.MOST)
+        _, before, _ = pp_art.scene(n, pp_art.times(n)["d"] - .01, 1)
+        assert any(one[0] is pp_art.letter("=", 1) for one in before) and not any(one[0] is pp_art.letter("D", 1) for one in before)
+    letters = [one for one in pp_art.scene(1, pp_art.times(1)["end"], 1)[1] if one[2] == pp_art.BASE - pp_art.SIZE * .4]
+    assert len(letters) == 3 and all(one[0].height < pp_art.letter("D", 1).height * .4 for one in letters)  # 8=D, tiny now
 
 
 def test_8ball_pictures():
@@ -2490,7 +2788,8 @@ def test_unchanging_pictures_are_drawn_ahead():
         assert drawn == [(1, "later"), (2, "later")]  # so nobody waits for them
         for cog in (Games(None), Drops(None), Fun(None), heists.Heists(None)):
             assert cog.ahead()
-        assert len(Fun(None).ahead()) == len(ANSWERS) == ball_art.shake.cache_info().maxsize  # all of them fit
+        assert len(Fun(None).ahead()) == len(ANSWERS) + pp_art.MOST  # all of them fit
+        assert ball_art.shake.cache_info().maxsize == len(ANSWERS) and pp_art.measure.cache_info().maxsize == pp_art.MOST
         assert len(KINDS) == game_art.fall.cache_info().maxsize
         kept = [game_art.flip, game_art.unbox, game_art.reels, heist_art.wires, heist_art.spots]
         assert all(hasattr(picture, "cache_info") for picture in kept)
@@ -2510,7 +2809,7 @@ def test_what_is_drawn_ahead_is_what_gets_used():
         games, shop, member = drops.bot.get_cog("Games"), Shop(drops.bot), ShopMember(guild, 1)
         cogs = {"Games": games, "Drops": drops, "Shop": shop, "Fun": Fun(drops.bot), "Heists": heists.Heists(drops.bot), "Moderation": NS(blocked=lambda _: False)}
         drops.bot.get_cog = cogs.get
-        kept = [game_art.flip, game_art.unbox, game_art.reels, game_art.fall, ball_art.shake, heist_art.wires, heist_art.spots]
+        kept = [game_art.flip, game_art.unbox, game_art.reels, game_art.fall, ball_art.shake, heist_art.wires, heist_art.spots, pp_art.measure]
         drawing.kept.clear()
         for art in kept:
             art.cache_clear()
@@ -2528,6 +2827,10 @@ def test_what_is_drawn_ahead_is_what_gets_used():
             for one in ANSWERS:
                 with patch("random.choice", return_value=one):
                     await Fun.eightball.callback(cogs["Fun"], NS(defer=AsyncMock(), send=AsyncMock()), question="x")
+            cogs["Economy"] = NS(photos=AsyncMock(return_value=[b""]))
+            for n in range(1, pp_art.MOST + 1):
+                with patch("random.randint", return_value=n), patch("cogs.fun.pp_art.measured", return_value=b""):
+                    await Fun.ppsize.callback(cogs["Fun"], NS(defer=AsyncMock(), send=AsyncMock(), author=member))
         for kind in KINDS:
             await db.run("DELETE FROM settings WHERE key = 'drop'")
             await drops.post(guild.general, kind)

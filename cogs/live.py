@@ -23,6 +23,21 @@ NEW_VIDEO = 48 * 3600  # older videos are never announced as new
 VIDEO_FAILS = 36  # failed checks in a row, so six hours, before it counts as broken
 BROWSER = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 LABELS = {"tiktok": "Watch on TikTok", "twitch": "Watch on Twitch"}
+ART = config.ROOT / "assets" / "live"  # the two animations, drawn ahead of time by assets/make_live.py
+BEFORE = 20 * 60  # a post of his up to this long before the stream began counts as the announcement of it
+NEVER_OLDER = 6 * 3600  # but not one from this long ago
+LOOKED_AT = 30  # posts read in each channel
+LOOK_FOR = 6  # seconds for all of it. The alert doesn't wait longer than that to find out
+PICTURES = {"live": "attachment://live.gif", "ended": "attachment://ended.gif"}
+
+
+def film(name: str) -> discord.File | None:
+    """An animation for the post. Without it the post is still sent."""
+    try:
+        return discord.File(io.BytesIO((ART / f"{name}.gif").read_bytes()), f"{name}.gif")
+    except OSError as e:
+        log.warning("No %s picture for the post: %s", name, e)
+        return None
 
 
 def links(platforms: list[str]) -> discord.ui.View:
@@ -171,19 +186,21 @@ class Live(commands.Cog):
             if before["active"] and before["message"]:  # an old post nobody closed
                 await self.edit(guild, {**before, "active": False, "ended": before["seen"]})
             role = lookup.role(guild, config.LIVE_PING_ROLE)
-            cover = await self.cover(room.get("cover", ""))
-            embed = self.embed(state)
-            if cover:
-                embed.set_image(url="attachment://live.jpg")
+            cover, gif = await self.cover(room.get("cover", "")), film("live")
+            state.update(cover=bool(cover), look="live" if gif else "")
+            everyone, roles = await self.his_pings(guild, max(state["started"] - BEFORE, now - NEVER_OLDER))
+            ping_role = bool(role) and role.id not in roles
+            if everyone:
+                log.info("He already pinged everyone himself, so I don't")
             message = await channel.send(
                 # The role is in there too, for people who mute @everyone but picked Live Pings.
-                content=f"@everyone {role.mention if role else ''} **{config.TIKTOK_USER} went live!**",
-                embed=embed,
-                file=cover or discord.utils.MISSING,
+                content=" ".join([*([] if everyone else ["@everyone"]), *([role.mention] if ping_role else []), f"**{config.TIKTOK_USER} went live!**"]),
+                embed=self.embed(state),
+                files=[f for f in (gif, cover) if f] or discord.utils.MISSING,
                 view=links(state["platforms"]),
-                allowed_mentions=discord.AllowedMentions(everyone=True, roles=True),
+                allowed_mentions=discord.AllowedMentions(everyone=not everyone, roles=ping_role),
             )
-            state.update(message=message.id, channel=channel.id, cover=bool(cover))
+            state.update(message=message.id, channel=channel.id)
             self.edited = now
         elif action or state["active"] and now - self.edited >= REFRESH:
             self.edited = now
@@ -192,6 +209,27 @@ class Live(commands.Cog):
         await self.bot.db.set("live", state)
         self.unsaved = None
         return action
+
+    async def his_pings(self, guild: discord.Guild, since: float) -> tuple[bool, set[int]]:
+        """What he pinged himself in the announcements since then, so nobody gets the same ping twice. Not knowing means pinging."""
+        everyone, roles = False, set()
+
+        async def read():
+            nonlocal everyone
+            for channel in {c.id: c for c in (lookup.channel(guild, "announcements"), lookup.channel(guild, "live")) if c}.values():
+                async for post in channel.history(limit=LOOKED_AT):  # the newest first
+                    if post.created_at.timestamp() < since:
+                        break
+                    if post.author.id == config.STREAMER_ID:
+                        text = post.content or ""  # @here alone only reaches the people who are online
+                        everyone |= bool(post.mention_everyone) and ("@here" not in text or "@everyone" in text)
+                        roles.update(post.raw_role_mentions)
+
+        try:
+            await asyncio.wait_for(read(), LOOK_FOR)
+        except Exception as e:  # whatever it found before this is kept
+            log.warning("Couldn't see if he announced it himself: %s: %s", type(e).__name__, e)
+        return everyone, roles
 
     async def cover(self, url: str) -> discord.File | None:
         """TikTok's cover links stop working after a while, so the picture goes in the post itself."""
@@ -224,11 +262,18 @@ class Live(commands.Cog):
             return False
         try:
             message = channel.get_partial_message(state["message"])
-            if state["active"]:
+            if not state["active"]:
+                gif = film("ended")
+                state.update(cover=False, look="ended" if gif else "")  # the pictures change when the stream ends
+                await message.edit(embed=self.embed(state), view=None, attachments=[gif] if gif else [])
+            elif state.get("look") == "live":
                 await message.edit(embed=self.embed(state), view=links(state["platforms"]))
-            else:
-                state["cover"] = False  # the picture goes when the stream does
-                await message.edit(embed=self.embed(state), view=None, attachments=[])
+            elif gif := film("live"):  # open again after it ended, or posted before it had a picture
+                state.update(cover=False, look="live")
+                await message.edit(embed=self.embed(state), view=links(state["platforms"]), attachments=[gif])
+            else:  # no picture to put on it, so what's on it stays
+                state["look"] = "" if state.get("look") == "ended" else state.get("look", "")
+                await message.edit(embed=self.embed(state), view=links(state["platforms"]))
         except discord.NotFound:
             log.info("The live announcement was deleted by hand")
             return False
@@ -238,12 +283,13 @@ class Live(commands.Cog):
         started = int(state["started"])
         if not state["active"]:
             minutes = int(state["ended"] - started) // 60  # 0 when no check ever confirmed the stream
-            length = f"Live for {minutes // 60}h {minutes % 60}m. " if minutes > 0 else ""
             embed = discord.Embed(
                 title="Stream ended",
-                description=f"{length}Thanks for pulling up.",
+                description=f"Live for {minutes // 60}h {minutes % 60}m." if minutes > 0 else None,
                 color=0x4B5563,
             )
+            if picture := PICTURES.get(state.get("look", "")):
+                embed.set_image(url=picture)
             if state.get("title"):
                 embed.add_field(name="Stream", value=state["title"][:1000], inline=False)
             if state.get("peak"):
@@ -261,11 +307,15 @@ class Live(commands.Cog):
         viewers = (self.tiktok.stream.get("viewers", 0) if self.tiktok else 0) + stream.get("viewer_count", 0)
         if viewers:
             embed.add_field(name="Watching", value=f"{viewers:,}")
+        picture = PICTURES.get(state.get("look", ""))
+        if picture:
+            embed.set_image(url=picture)
+        small = embed.set_thumbnail if picture else embed.set_image  # without the animation the stream's own picture is the big one
         if state.get("cover"):
-            embed.set_image(url="attachment://live.jpg")
+            small(url="attachment://live.jpg")
         elif stream.get("thumbnail_url"):
             image = stream["thumbnail_url"].replace("{width}", "1280").replace("{height}", "720")
-            embed.set_image(url=f"{image}?t={started}")
+            small(url=f"{image}?t={started}")
         return embed
 
     @commands.hybrid_command()
