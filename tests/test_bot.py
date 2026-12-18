@@ -16,12 +16,14 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
+import betterproto2
 import discord
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from discord.ext import commands
 from PIL import Image, ImageChops, ImageDraw, ImageStat
+from TikTokLive.events import CommentEvent, GiftEvent
 
 import qwotuhbot
 from cogs.community import Community
@@ -496,6 +498,56 @@ def test_gifts_before_linking_are_paid_on_link():
         await cog.take_comment("8", "stranger", "hi")
         assert await db.coins(8) == 0
     with_gifts(check)
+
+
+def wire(cls, **fields) -> bytes:
+    """A message the way TikTok sends it. Built by hand, because making one with the library hides whether it can read it."""
+    out = b""
+    for name, value in fields.items():
+        number = cls._betterproto.meta_by_field_name[name].number
+        if isinstance(value, int):
+            out += betterproto2.encode_varint(number << 3) + betterproto2.encode_varint(value)
+        else:
+            value = value.encode() if isinstance(value, str) else value
+            out += betterproto2.encode_varint(number << 3 | 2) + betterproto2.encode_varint(len(value)) + value
+    return out
+
+
+def inside(cls, name):
+    return cls._betterproto.cls_by_field[name]
+
+
+def fan(event, sender=7) -> bytes:
+    """Someone in his fan club."""
+    user = inside(event, "user")
+    club = inside(user, "fans_club")
+    badge = wire(inside(club, "data"), club_name="QWO", level=12, user_fans_club_status=1)
+    return wire(user, id=sender, display_id=f"user{sender}", fans_club=wire(club, data=badge), upcoming_event_list=b"")
+
+
+def test_gifts_and_chat_from_his_fan_club_count():
+    async def check(cog, db, channel, member):
+        assert await db.use_link_code(await db.new_link_code(1), "7", "user7") == 1
+        rose = wire(inside(GiftEvent, "gift"), id=5655, name="Rose", diamond_count=10, type=1)
+        for msg, end in ((1, 0), (2, 1)):  # a combo of five: still going, then over
+            await cog.on_gift(GiftEvent().parse(wire(
+                GiftEvent, common=wire(inside(GiftEvent, "common"), msg_id=msg), gift=rose, user=fan(GiftEvent), repeat_count=5, repeat_end=end,
+            )))
+        assert await db.stream_diamonds(5000) == 50 and (await db.user(1))["gifted"] == 50 * config.COINS_PER_DIAMOND
+        await cog.on_comment(CommentEvent().parse(wire(CommentEvent, user=fan(CommentEvent), content="hi qwotuh")))
+        assert (await db.user(1))["coins"] == 600  # watch bonus and chatting
+    with_gifts(check)
+
+
+def test_everything_in_a_gift_or_chat_message_can_be_read():
+    seen, todo = set(), [GiftEvent, CommentEvent]
+    while todo:
+        kind = todo.pop()
+        if kind not in seen and hasattr(kind, "_betterproto"):
+            seen.add(kind)
+            kind.parse(b"")
+            todo += kind._betterproto.cls_by_field.values()
+    assert len(seen) > 100
 
 
 def test_link_codes_are_single_use_and_expire():

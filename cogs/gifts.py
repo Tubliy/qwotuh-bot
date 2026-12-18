@@ -7,6 +7,7 @@ import time
 from functools import partial
 
 import aiohttp
+import betterproto2
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -32,6 +33,16 @@ REALLY_OVER = 3600  # he sometimes ends a stream on purpose and starts again, so
 TOO_LATE = 24 * 3600  # after this nobody needs the post anymore
 SEND_AGAIN = (30, 120, 300)  # when Discord is down
 SHOWN = 11  # gifters on the picture: three big ones and four full rows
+
+
+def parse(cls, raw: bytes, /):
+    """The library's own, with another name for the bytes. It calls them `data`, and that hid TikTok's module of the same name:
+    a gift or chat message with the sender's fan club in it couldn't be read, and was dropped."""
+    with io.BytesIO(raw) as stream:
+        return cls().load(stream)
+
+
+betterproto2.Message.parse = classmethod(parse)
 
 
 def bar(have: int, need: int, width: int = 14) -> str:
