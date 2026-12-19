@@ -16,15 +16,16 @@ from PIL import Image, ImageOps
 
 from cogs.games import BOX_PRICE, box_odds, stage
 from cogs.moderation import Moderation
+from cogs.shows import WORDS
 from cogs.welcome import kept_roles
-from core import config, drawing, lookup, shop_art
+from core import cards, config, drawing, lookup, shop_art
 from core.answer import Press
 from core.blueprint import ROLES
 from core.live import IDLE
 
 log = logging.getLogger("shop")
 DAYS = 30  # how long a role or an emoji lasts
-BOOST_HOURS, PARTY_HOURS = 24, 1
+BOOST_HOURS, HYPE_HOURS, PARTY_HOURS = 24, 24, 1
 ROLE_LIMIT = 240  # Discord allows 250, and staff need some room
 REASON = "Bought with Q Coins"
 
@@ -41,10 +42,16 @@ ITEMS = {
     # Three to a row, in the picture and as buttons. Names and order are picked so three buttons fit next to each other on a phone.
     "color": Item("Name color", 10_000, "Yours to keep"),
     "emoji": Item("Own emoji", 30_000, f"For {DAYS} days"),
-    "party": Item("Coin party", 50_000, "Double coins for all"),
+    "style": Item("Card style", 15_000, "For your /rank card"),
     "role": Item("Own role", 25_000, f"For {DAYS} days"),
     "boost": Item("Double XP", 10_000, f"For {BOOST_HOURS} hours"),
+    "save": Item("Streak save", 15_000, "Miss a stream, keep it"),
+    "party": Item("Coin party", 50_000, "Double coins for all"),
+    "rain": Item("Coin rain", 20_000, "Others share them"),
+    "pie": Item("Pie attack", 2_000, "Right in the face"),
     "box": Item("Mystery box", BOX_PRICE, "Up to 50,000 inside"),
+    "fireworks": Item("Fireworks", 10_000, "With your own words"),
+    "hype": Item("Hype bot", 8_000, f"A fan for {HYPE_HOURS} hours"),
     "shoutout": Item("Shoutout", 20_000, "He reads it out", "Your message"),
     "song": Item("Pick a song", 15_000, "He plays it live", "Song and artist"),
     "look": Item("Pick his filter", 15_000, "For 10 minutes", "Which filter or effect"),
@@ -54,9 +61,14 @@ ITEMS = {
 }
 PRESTIGE_PRICE = 50_000  # times the rank, so Master Prestige is ten times this
 TABS = {  # what the button says, and the color around the cards
-    "you": ("For you", (168, 85, 247)), "stream": ("On stream", (244, 63, 148)), "prestige": ("Prestige", (250, 190, 30)),
+    "you": ("For you", (168, 85, 247)), "fun": ("Fun", (14, 165, 233)), "stream": ("Live", (244, 63, 148)),
+    "prestige": ("Prestige", (250, 190, 30)),
 }
-SHELF = {"you": [k for k, i in ITEMS.items() if not i.ask], "stream": [k for k, i in ITEMS.items() if i.ask]}
+SHELF = {  # six to a page
+    "you": ["color", "emoji", "style", "role", "boost", "save"], "fun": ["party", "rain", "pie", "box", "fireworks", "hype"],
+    "stream": [k for k, i in ITEMS.items() if i.ask],
+}
+EARNED = ("box", "rain")  # not for gift coins: those can't be gambled or given to others
 # Until qwotuh picks what he wants to do on stream, those are off. /shopitem switches each one on.
 OFF_AT_FIRST = SHELF["stream"]
 
@@ -208,6 +220,64 @@ class Sure(ui.View):
         await interaction.client.on_slash_error(interaction, error)
 
 
+class Looks(ui.View):
+    """Try a card style on before buying it. Nobody else sees it."""
+
+    def __init__(self, shop, opened: discord.Interaction, owned: dict[str, bool]):
+        super().__init__(timeout=600)
+        self.shop, self.opened, self.owned = shop, opened, owned
+        self.style = None
+        self.turning = asyncio.Lock()  # one after the other, so the last one they picked is what stays
+        self.pick.options = [discord.SelectOption(label="The normal one", value=OFF), *(
+            discord.SelectOption(label=name, value=key, description="You have it" if key in owned else None) for key, (name, _) in cards.STYLES.items())]
+        self.remove_item(self.take)
+
+    def says(self) -> str:
+        if self.style is None:
+            return f"Pick one to see your own card in it. Each is {ITEMS['style'].price:,}, and yours to keep."
+        return "This is how it looks on you."
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not self.opened.is_expired():
+            return True
+        await interaction.response.send_message("That took too long. Open the card styles again from the shop.", ephemeral=True)
+        return False
+
+    @ui.select(placeholder="Pick one")
+    async def pick(self, interaction: discord.Interaction, picked: ui.Select):
+        press = Press(interaction)
+        async with self.turning:
+            if self.is_finished():
+                return
+            style = "" if picked.values[0] == OFF else picked.values[0]
+            card = await self.shop.bot.get_cog("Economy").card(interaction.user, style)
+            if self.is_finished():
+                return  # they took the one before this
+            self.style = style
+            for option in picked.options:
+                option.default = option.value == picked.values[0]
+            self.take.label = "Use it" if not style or style in self.owned else f"Buy it for {ITEMS['style'].price:,}"
+            self.take.custom_id = f"take:{style}"  # the old button can still be pressed until the new one is there, and it's for the old style
+            if self.take not in self.children:
+                self.add_item(self.take)
+            await press.change(content=self.says(), attachments=[card], view=self)
+
+    @ui.button(style=discord.ButtonStyle.success)
+    async def take(self, interaction: discord.Interaction, _):
+        if self.is_finished():
+            return  # two quick clicks
+        self.stop()
+        style = interaction.data["custom_id"].removeprefix("take:")
+        await interaction.response.edit_message(content="One moment…", attachments=[], view=None)
+        try:
+            await self.shop.sell(self.opened, "style", partial(self.shop.buy_style, interaction.user, style))
+        finally:
+            await interaction.delete_original_response()
+
+    async def on_error(self, interaction: discord.Interaction, error: Exception, _):
+        await interaction.client.on_slash_error(interaction, error)
+
+
 class OrderButtons(ui.View):
     """Under every order in the mod log."""
 
@@ -263,6 +333,9 @@ class Shop(commands.Cog):
     async def on_ready(self):
         for tab in TABS:  # so nobody has to wait for them
             await self.picture(tab)
+
+    def ahead(self) -> list:
+        return [cards.looks]
 
     async def off(self) -> list[str]:
         """What can't be bought right now."""
@@ -339,27 +412,36 @@ class Shop(commands.Cog):
         if key == "prestige" and rank > 10:
             raise commands.BadArgument("You have every rank.")
         name, price = (prestige_name(rank), PRESTIGE_PRICE * rank) if key == "prestige" else ITEMS[key][:2]
-        wallet, box = await self.bot.db.user(member.id), key == "box"
-        have = wallet["coins" if box else "total"]
-        back_to_it = key == "color" and await self.perk(member.id, "color")  # switching it off, or on again, is free
-        if have < price and not back_to_it:
+        earned = key in EARNED
+        have = (await self.bot.db.user(member.id))["coins" if earned else "total"]
+        # Anyone can try the styles on. Switching a color off, or on again, is free.
+        if have < price and key != "style" and not (key == "color" and await self.perk(member.id, "color")):
             raise commands.BadArgument(
-                f"{name} costs {price:,} and you have {have:,}{' earned coins. Gift coins do not work for boxes' if box else ''}.")
+                f"{name} costs {price:,} and you have {have:,}{' earned coins. Gift coins do not work for this one' if earned else ''}.")
         if form := self.form(key):
             return await interaction.response.send_modal(form)
         await interaction.response.defer()
+        if key == "style":
+            looks = Looks(self, interaction, await self.bot.db.styles(member.id))
+            picture = discord.File(io.BytesIO(await drawing.draw(cards.looks)), "styles.jpg")
+            return await interaction.followup.send(looks.says(), file=picture, view=looks, ephemeral=True)
         question = {
             "prestige": f"Buy **{name}**?", "boost": f"Earn twice the XP for {BOOST_HOURS} hours?",
             "party": f"Give everyone double coins for {PARTY_HOURS} hour?", "box": f"Open a mystery box? What can be inside:\n{box_odds()}",
+            "save": "Buy a streak save? If you miss one of his streams, it keeps your stream streak going. "
+                    "It also works for the last one you missed, if you haven't been back since.",
+            "rain": f"Drop {price:,} coins in general? Everyone else who presses the button gets a share. If nobody does, you get them back.",
+            "hype": f"Get a fan? The bot reacts to your messages for {HYPE_HOURS} hours.",
         }[key]
 
         async def action(sure: discord.Interaction):
-            if box:  # shown to everyone, unless the shop itself is private
+            if key == "box":  # shown to everyone, unless the shop itself is private
                 private = interaction.message.flags.ephemeral
                 await self.bot.get_cog("Games").open_box(member, stage(partial(sure.followup.send, wait=True, ephemeral=private)))
                 return await self.refresh(interaction)
             buy = {"prestige": partial(self.buy_prestige, member, rank), "boost": partial(self.buy_boost, member),
-                   "party": partial(self.buy_party, member)}[key]
+                   "party": partial(self.buy_party, member), "save": partial(self.buy_save, member), "hype": partial(self.buy_hype, member),
+                   "rain": partial(self.bot.get_cog("Shows").rain, member, price)}[key]
             await self.sell(interaction, key, buy)
         await interaction.followup.send(question, view=Sure(f"Yes, for {price:,}", action), ephemeral=True)
 
@@ -382,6 +464,13 @@ class Shop(commands.Cog):
             return Form(
                 self, key, self.buy_emoji, line("Name", "Letters, numbers and _", min_length=2, max_length=32),
                 ui.Label(text="Picture", description="A still PNG or JPG. Square works best. A mod checks it first.", component=ui.FileUpload()))
+        shows = self.bot.get_cog("Shows")
+        if key == "pie":
+            return Form(self, key, lambda member, target: shows.pie(member, ITEMS[key].price, target), ui.Label(
+                text="Who gets it?", description="One in ten slips and lands on you", component=ui.UserSelect(placeholder="Pick someone", required=True)))
+        if key == "fireworks":
+            return Form(self, key, lambda member, words: shows.fireworks(member, ITEMS[key].price, words), line(
+                "What it says", "Leave it empty for your name", required=False, max_length=WORDS))
         if key in SHELF["stream"]:
             item = ITEMS[key]
             return Form(self, key, partial(self.order, key=key), line(item.ask, item.hint or None, min_length=2, max_length=200))
@@ -392,11 +481,17 @@ class Shop(commands.Cog):
             raise commands.BadArgument("The shop doesn't have that right now.")
 
     async def sell(self, interaction: discord.Interaction, key: str, buy) -> None:
+        """buy returns what to tell them. Shows also return the rest of the show, for once that's done."""
         async with self.lock:
             await self.check_open(key)
-            text = await buy()
-        await interaction.followup.send(text, ephemeral=True)
-        await self.refresh(interaction, next((tab for tab, keys in SHELF.items() if key in keys), "prestige"))
+            sold = await buy()
+        text, after = sold if isinstance(sold, tuple) else (sold, None)
+        try:
+            await interaction.followup.send(text, ephemeral=True)
+            await self.refresh(interaction, next((tab for tab, keys in SHELF.items() if key in keys), "prestige"))
+        finally:
+            if after:
+                await after()
 
     async def refresh(self, interaction: discord.Interaction, tab: str | None = None) -> None:
         """The balance changed, and maybe the next rank. Without a tab, whatever page is open stays open."""
@@ -440,16 +535,43 @@ class Shop(commands.Cog):
         await self.bot.db.set(f"roles:{member.id}", sorted({*kept_roles(member), role.name}))
         return f"You're now **{role.name}** 🎖️"
 
-    async def add_boost(self, user_id: int) -> float:
-        had = await self.perk(user_id, "boost")
-        until = max(time.time(), had["until"] if had else 0) + BOOST_HOURS * 3600
-        await self.save(user_id, "boost", 0, 0, until)
+    async def longer(self, user_id: int, kind: str, hours: int) -> float:
+        """Another one adds on to what they have."""
+        had = await self.perk(user_id, kind)
+        until = max(time.time(), had["until"] if had else 0) + hours * 3600
+        await self.save(user_id, kind, 0, 0, until)
         return until
+
+    async def add_boost(self, user_id: int) -> float:
+        return await self.longer(user_id, "boost", BOOST_HOURS)
 
     async def buy_boost(self, member: discord.Member) -> str:
         async with self.paying(member.id, ITEMS["boost"].price):
             until = await self.add_boost(member.id)
         return f"🚀 Double XP until <t:{int(until)}:f>."
+
+    async def buy_hype(self, member: discord.Member) -> str:
+        async with self.paying(member.id, ITEMS["hype"].price):
+            until = await self.longer(member.id, "hype", HYPE_HOURS)
+        return f"🤖 I'm your biggest fan until <t:{int(until)}:f>."
+
+    async def buy_save(self, member: discord.Member) -> str:
+        if not await self.bot.db.one("SELECT 1 FROM tiktoks WHERE user_id = ?", member.id):
+            raise commands.BadArgument("Streaks need your TikTok account. Run `/link` first.")
+        if await self.perk(member.id, "save"):
+            raise commands.BadArgument("You already have one. It waits until you miss a stream.")
+        async with self.paying(member.id, ITEMS["save"].price):
+            await self.save(member.id, "save", 0, 0, None)
+        return "🧊 Your streak save is ready. It gets used when you miss a stream and come to the next one."
+
+    async def buy_style(self, member: discord.Member, style: str) -> str:
+        owned = await self.bot.db.styles(member.id)
+        if owned.get(style) or not style and not any(owned.values()):
+            raise commands.BadArgument("That's already your card.")
+        async with self.paying(member.id, 0 if not style or style in owned else ITEMS["style"].price):
+            await self.bot.db.wear(member.id, style)
+        return f"Your card is now **{cards.STYLES[style][0]}**. See it with `/rank`." if style else \
+            "Your card is the normal one again. Going back to one you have is free."
 
     async def buy_party(self, member: discord.Member) -> str:
         if await self.bot.db.get("doublecoins", False):
@@ -460,7 +582,7 @@ class Shop(commands.Cog):
         if channel := lookup.channel(member.guild, "general"):
             try:
                 await channel.send(
-                    f"🎉 {member.mention} bought a coin party! Double coins for everyone until <t:{int(until)}:t>.",
+                    f"🎉 {lookup.name(member)} bought a coin party! Double coins for everyone until <t:{int(until)}:t>.",
                     allowed_mentions=discord.AllowedMentions.none())
             except discord.HTTPException as e:
                 log.warning("Coin party not announced: %s", e)
@@ -718,7 +840,7 @@ class Shop(commands.Cog):
             lines.append(f"And {len(rows) - 10} more.")
         await channel.send(
             f"<@{config.STREAMER_ID}>", allowed_mentions=discord.AllowedMentions(users=True),
-            embed=discord.Embed(title="Paid for, and waiting for this stream", description="\n\n".join(lines), color=config.AMBER),
+            embed=discord.Embed(title="Paid for, and waiting for this stream", description=lookup.names(self.bot.home, "\n\n".join(lines), staff=True), color=config.AMBER),
         )
 
     # --- commands ---

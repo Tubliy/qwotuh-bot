@@ -59,7 +59,7 @@ class Giveaways(commands.Cog):
         prize, ends = prize[:250], time.time() + seconds
         embed = discord.Embed(
             title=prize, color=config.VIOLET,
-            description=f"Ends <t:{int(ends)}:R>\nWinners: **{winners}**\nHosted by {ctx.author.mention}",
+            description=f"Ends <t:{int(ends)}:R>\nWinners: **{winners}**\nHosted by {lookup.name(ctx.author)}",
         )
         ping = lookup.role(ctx.guild, "Event Pings")
         message = await channel.send(
@@ -150,7 +150,7 @@ class Giveaways(commands.Cog):
         winners = ", ".join(f"<@{e['user_id']}>" for e in entries if e["won"] == 1)
         embed = discord.Embed(
             title=row["prize"], color=0x4B5563,
-            description=f"Ended\nWinners: {winners or 'nobody entered'}\nEntries: {len(entries)}",
+            description=f"Ended\nWinners: {lookup.names(self.bot.home, winners) or 'nobody entered'}\nEntries: {len(entries)}",
         )
         message = channel.get_partial_message(row["message_id"])
         await message.edit(embed=embed, view=None)

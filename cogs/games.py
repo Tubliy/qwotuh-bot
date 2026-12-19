@@ -12,12 +12,14 @@ import discord
 from discord.ext import commands
 
 from core import cards, config, drawing, duel_art, game_art
-from core.answer import Press
+from core.answer import LOST, Press
 
 log = logging.getLogger("games")
 NOT_ENOUGH = "You don't have that many earned coins. Coins from TikTok gifts only work in the shop."
 SLOTS = game_art.SLOTS
 BOX_PRICE = 5_000
+WINS = 3  # different people that someone with a bounty on their head has to beat to get those coins themselves
+REAL = 1_000  # a duel only counts for that with at least this much each, or a friend could lose a few for 1 coin
 BOOST = "boost"  # a day of double XP instead of coins
 # What's in a mystery box, and how many times out of 1,000. About 87% comes back, counting the XP at its shop price.
 BOX = {1_000: 300, 2_500: 280, 5_000: 200, 7_500: 100, 10_000: 50, 25_000: 15, 50_000: 5, BOOST: 50}
@@ -43,7 +45,7 @@ def stage(send):
         if sent:
             await sent.edit(**what)
         else:
-            what["files"] = what.pop("attachments")
+            what["files"] = what.pop("attachments", None)
             sent = await send(**{name: value for name, value in what.items() if value is not None})
         return sent
     return show
@@ -99,9 +101,11 @@ class Duel(discord.ui.View):
         self.line = f"{amount:,} each, winner takes {amount * 2:,}"
         self.message: discord.Message | None = None
         self.won, self.film = random.randrange(2), None
+        self.theme = games.theme = random.choice([name for name in duel_art.THEMES if name != games.theme])  # not the same one twice in a row
+        self.heads = 0, 0  # the bounties they were told about
 
     def prepare(self) -> None:
-        self.film = asyncio.ensure_future(drawing.draw(partial(duel_art.fight, self.faces, self.names, self.amount * 2, self.won), ahead=True))
+        self.film = asyncio.ensure_future(drawing.draw(partial(duel_art.fight, self.faces, self.names, self.amount * 2, self.won, self.theme), ahead=True))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user == self.players[1]:
@@ -131,20 +135,21 @@ class Duel(discord.ui.View):
             return  # two quick clicks
         self.stop()
         film, show, db, won, (host, rival) = self.drop_film(), Press(interaction).change, self.games.bot.db, self.won, self.players
+        bounties, order = self.games.bot.get_cog("Bounties"), (won, 1 - won)  # the winner first
+        winner, loser = (self.players[i] for i in order)
         # Bets are only taken now, so an unanswered duel never holds anyone's coins.
-        if not await db.spend(host.id, self.amount):
-            return await show(content=f"{host.mention} can't cover the bet.", view=None)
-        if not await db.spend(rival.id, self.amount):
-            await db.earn(host.id, coins=self.amount)
-            return await show(content=f"{rival.mention} can't cover the bet.", view=None)
-        await db.earn(self.players[won].id, coins=self.amount * 2)
+        broke, *got = await db.end_duel(winner.id, loser.id, self.amount, WINS if self.amount >= REAL else 0)
+        if broke:
+            return await show(content=f"<@{broke}> can't cover the bet.", view=None)
         says = f"⚔️ {host.mention} against {rival.mention}, for **{self.amount * 2:,}** {config.COIN}"
-        with suppress(discord.HTTPException, aiohttp.ClientError, OSError):  # they're paid, so the result has to come
+        with suppress(*LOST):  # they're paid, so the result has to come
             await show(content=says, view=None)  # so they can see that it's on. The fight takes a moment to send
         await self.games.reveal(
-            show, film, partial(duel_art.fought, self.faces, self.names, self.amount * 2, won),
-            f"⚔️ {self.players[won].mention} won the duel and **{self.amount * 2:,}** {config.COIN}", says=says,
+            show, film, partial(duel_art.fought, self.faces, self.names, self.amount * 2, won, self.theme),
+            f"⚔️ {winner.mention} won the duel and **{self.amount * 2:,}** {config.COIN}"
+            + (f"\nThe bounty on {loser.mention} was already gone." if self.heads[1 - won] and not got[0] else ""), says=says,
         )
+        await bounties.show(interaction.channel, winner, loser, [self.faces[i] for i in order], [self.names[i] for i in order], got)
 
     @discord.ui.button(label="Decline", style=discord.ButtonStyle.secondary)
     async def decline(self, interaction: discord.Interaction, _):
@@ -159,7 +164,7 @@ class Games(commands.Cog):
     """Games"""
 
     def __init__(self, bot):
-        self.bot = bot
+        self.bot, self.theme = bot, None  # of the last duel
 
     async def reveal(
         self, show, moving, still, text: str, again: dict | None = None, player=None, says: str | None = None,
@@ -274,10 +279,14 @@ class Games(commands.Cog):
         await ctx.defer()
         faces = await self.bot.get_cog("Economy").photos([ctx.author, member])
         view = Duel(self, ctx.author, member, amount, faces)
-        picture = await drawing.draw(partial(duel_art.challenge, faces, view.names, view.line))
+        picture = await drawing.draw(partial(duel_art.challenge, faces, view.names, view.line, view.theme))
         view.prepare()
+        heads = [await self.bot.db.bounty(player.id) for player in view.players]
+        if amount >= REAL:
+            view.heads = heads
         view.message = await ctx.send(
-            f"{member.mention}, {ctx.author.mention} wants to duel for **{amount:,}** {config.COIN}. You have a minute.",
+            f"{member.mention}, {ctx.author.mention} wants to duel for **{amount:,}** {config.COIN}. You have a minute."
+            + self.bot.get_cog("Bounties").stakes(view.players, heads, amount >= REAL),
             file=discord.File(io.BytesIO(picture), "duel.jpg"), view=view,
         )
 

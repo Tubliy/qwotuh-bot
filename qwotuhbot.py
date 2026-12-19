@@ -12,7 +12,7 @@ from core.db import Database
 
 COGS = (
     "health", "live", "gifts", "server", "welcome", "roles", "tickets", "moderation", "logs", "economy", "games", "shop",
-    "drops", "heists", "giveaways", "community", "voice", "utility", "fun",
+    "shows", "drops", "heists", "lottery", "bounties", "streaks", "giveaways", "community", "voice", "utility", "fun",
 )
 log = logging.getLogger("bot")
 
@@ -66,12 +66,17 @@ class QwotuhBot(commands.Bot):
         self.last_seen = await self.db.get("last_seen", 0)
         for cog in COGS:
             await self.load_extension(f"cogs.{cog}")
-        guild = discord.Object(config.GUILD_ID)
-        self.tree.copy_global_to(guild=guild)
+        self.tree.copy_global_to(guild=discord.Object(config.GUILD_ID))
+        await self.sync()
+
+    async def sync(self) -> None:
+        """Tell Discord which commands there are."""
         try:
-            await self.tree.sync(guild=guild)
+            await self.tree.sync(guild=discord.Object(config.GUILD_ID))
         except discord.Forbidden:
             raise SystemExit(f"Can't reach server {config.GUILD_ID}. Check GUILD_ID, and that the bot was added there.")
+        except discord.HTTPException:
+            log.exception("Commands not updated, so Discord still has the ones from before")
 
     async def get_context(self, origin, /, *, cls=Context):
         return await super().get_context(origin, cls=cls)

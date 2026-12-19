@@ -9,17 +9,17 @@ from contextlib import suppress
 from functools import partial
 from typing import NamedTuple
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
+from cogs.games import NOT_ENOUGH
+from cogs.moderation import Moderation
 from core import cards, config, drawing, game_art, lookup
-from core.answer import Press
+from core.answer import LOST, Press
 from core.live import IDLE
 
 log = logging.getLogger("drops")
-LOST = discord.HTTPException, aiohttp.ClientError, OSError  # when a post can't be changed
 
 
 class Drop(NamedTuple):
@@ -35,7 +35,9 @@ KINDS = {  # each has two pictures in assets/drops: closed and open
     "group": Drop("group chest", 10_000, 20_000, 10),
     "chest": Drop("treasure chest", 5_000, 8_000, 10),
     "vault": Drop("jackpot vault", 20_000, 30_000, 3),
+    "rain": Drop("coin rain", 20_000, 20_000, 0),  # never by itself, only from the shop
 }
+SHARED = ("group", "rain")  # for everyone who presses in time
 CHANNELS = ("general", "stream", "game-chat")
 STAYS = 10 * 60  # seconds until nobody can grab it anymore
 SHARE = 30  # seconds the others have after the first one is in on a group chest
@@ -48,6 +50,11 @@ def crowd(people: list[int]) -> str:
     """A message has no room for a hundred names."""
     more = len(people) - 25
     return ", ".join(f"<@{u}>" for u in people[:25]) + (f" and {more} more" if more > 0 else "")
+
+
+def opening(drop: dict) -> str:
+    """What the post starts with."""
+    return f"**<@{drop['by']}> made it rain {drop['coins']:,} coins!**" if drop.get("by") else f"**A {KINDS[drop['kind']].name} dropped!**"
 
 
 class Grab(discord.ui.View):
@@ -65,13 +72,15 @@ class Grab(discord.ui.View):
             drop = await db.get("drop")
             if not drop or drop["message"] != interaction.message.id or drop["ends"] <= time.time():
                 return await press.say("That one's gone.")  # also if the winner taps twice
-            if drop["kind"] != "group":
+            if drop.get("by") == interaction.user.id:
+                return await press.say("This one's from you, so it's for the others.")
+            if drop["kind"] not in SHARED:
                 await db.pay_drop([interaction.user.id])
             elif interaction.user.id in drop["people"]:
                 return await press.say("You're in. Wait for it to open.")
             else:
                 await drops.join(press, drop)
-        if drop["kind"] == "group":
+        if drop["kind"] in SHARED:
             return await drops.wait(drop)
         shown = False
         try:
@@ -137,27 +146,26 @@ class Drops(commands.Cog):
                 log.warning("No drop in #%s: %s", message.channel, e)
 
     # --- the drop ---
-    async def post(self, channel, kind: str | None = None) -> bool:
-        """False if the last one is still waiting for someone."""
+    async def post(self, channel, kind: str | None = None, by: int | None = None, coins: int = 0) -> bool:
+        """False if the last one is still waiting for someone. `by` is whoever pays for it, and how much."""
         async with self.lock:
             await self.clear()
             if await self.bot.db.get("drop"):
                 return False
             kind = kind or random.choices(list(KINDS), [d.times for d in KINDS.values()])[0]
-            drop, ends, group = KINDS[kind], time.time() + STAYS, kind == "group"
+            ends, group, (name, low, high, _) = time.time() + STAYS, kind in SHARED, KINDS[kind]
+            drop = {"kind": kind, "ends": ends, "coins": coins or random.randrange(low, high + 1, 50), "people": [], "by": by}
             rule = f"Press the button to get a share. It opens {SHARE} seconds after the first person is in." if group else \
                 "The first to grab it keeps what's inside."
             golden = "\nIt's golden hour: he's live, so drops come three times as often." if await self.golden() else ""
-            moving = await drawing.draw(partial(game_art.fall, kind, drop.name))
+            moving = await drawing.draw(partial(game_art.fall, kind, name))
             message = await channel.send(
-                f"**A {drop.name} dropped!** {rule} Gone <t:{int(ends)}:R>.{golden}",
+                f"{opening(drop)} {rule} Gone <t:{int(ends)}:R>.{golden}",
                 file=discord.File(io.BytesIO(moving), "drop.gif"), view=Grab("I'm in" if group else "Grab it"),
             )
             try:
-                await self.bot.db.set("drop", {
-                    "message": message.id, "channel": channel.id, "ends": ends, "kind": kind,
-                    "coins": random.randrange(drop.low, drop.high + 1, 50), "people": [],
-                })
+                if not await self.bot.db.put_drop({**drop, "message": message.id, "channel": channel.id}):
+                    raise commands.BadArgument(NOT_ENOUGH)
             except Exception:
                 await message.delete()  # its button could never work
                 raise
@@ -194,7 +202,7 @@ class Drops(commands.Cog):
         await self.bot.db.set("drop", drop)
         try:
             await press.change(
-                content=f"**A group chest dropped!** Press to get a share. Opens <t:{int(drop['ends'])}:R>.\nIn: {crowd(drop['people'])}")
+                content=f"{opening(drop)} Press to get a share. Opens <t:{int(drop['ends'])}:R>.\nIn: {crowd(drop['people'])}")
         except LOST as e:  # they're in, so the clock has to start
             log.warning("Group chest not updated: %s", e)
 
@@ -209,7 +217,8 @@ class Drops(commands.Cog):
         people = drop["people"]
         share = await self.bot.db.pay_drop(people)
         each = f"**{share:,}** {config.COIN}{' each' if len(people) > 1 else ''}"
-        got = f"{crowd(people)} opened the group chest!"
+        name = KINDS[drop["kind"]].name
+        got = f"{crowd(people)} caught <@{drop['by']}>'s {name}!" if drop.get("by") else f"{crowd(people)} opened the {name}!"
         if not message:
             return
         here = [m for u in people if (m := self.bot.home.get_member(u))][:game_art.SHOWN]
@@ -232,7 +241,15 @@ class Drops(commands.Cog):
                 await channel.get_partial_message(drop["message"]).delete()
             except discord.HTTPException as e:
                 log.info("Old drop not deleted: %s", e)
-        await self.bot.db.run("DELETE FROM settings WHERE key = 'drop'")
+        await self.take_back(drop)
+
+    async def take_back(self, drop: dict) -> None:
+        """Nobody got it. Whoever paid for it gets their coins back."""
+        if not drop.get("by"):
+            return await self.bot.db.run("DELETE FROM settings WHERE key = 'drop'")
+        await self.bot.db.pay_drop([drop["by"]])
+        if user := self.bot.get_user(drop["by"]):
+            await Moderation.tell(user, f"Nobody came to your {KINDS[drop['kind']].name}, so you got your {drop['coins']:,} Q Coins back.")
 
     async def deleted(self, message_ids: set[int]) -> None:
         """Someone removed the post, so it isn't waiting for anyone and a new one can come."""
@@ -243,7 +260,7 @@ class Drops(commands.Cog):
             if drop["people"]:  # they were in on time, so they get their share
                 await self.bot.db.pay_drop(drop["people"])
             else:
-                await self.bot.db.run("DELETE FROM settings WHERE key = 'drop'")
+                await self.take_back(drop)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent):

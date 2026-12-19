@@ -8,12 +8,13 @@ import random
 import sqlite3
 import time
 import zlib
+from collections.abc import Container
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import aiosqlite
 
-from core import config
+from core import config, streaks
 
 log = logging.getLogger("db")
 
@@ -28,11 +29,16 @@ CREATE TABLE IF NOT EXISTS users (
     xp INTEGER NOT NULL DEFAULT 0,
     last_daily REAL NOT NULL DEFAULT 0
 );
-CREATE TABLE IF NOT EXISTS links (
-    user_id INTEGER PRIMARY KEY,
-    tiktok_id TEXT NOT NULL UNIQUE,
+CREATE TABLE IF NOT EXISTS tiktoks (  -- someone can have more than one
+    tiktok_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
     handle TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS tiktoks_user ON tiktoks(user_id);
+-- Before that it was one each, in here. Old backups still have it.
+CREATE TABLE IF NOT EXISTS links (user_id INTEGER PRIMARY KEY, tiktok_id TEXT NOT NULL UNIQUE, handle TEXT NOT NULL);
+INSERT OR IGNORE INTO tiktoks SELECT tiktok_id, user_id, handle FROM links;
+DROP TABLE links;
 CREATE TABLE IF NOT EXISTS link_codes (
     code TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL UNIQUE,
@@ -59,6 +65,12 @@ CREATE TABLE IF NOT EXISTS attendance (
     stream INTEGER NOT NULL,
     user_id INTEGER NOT NULL,
     PRIMARY KEY (stream, user_id)
+);
+CREATE TABLE IF NOT EXISTS streaks (
+    user_id INTEGER PRIMARY KEY,
+    last INTEGER NOT NULL,  -- the newest stream day they were there
+    days INTEGER NOT NULL,
+    best INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS cases (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -111,8 +123,8 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE TABLE IF NOT EXISTS tempbans (user_id INTEGER PRIMARY KEY, until REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS perks (  -- bought in the shop. until is empty for what people keep
     user_id INTEGER NOT NULL,
-    kind TEXT NOT NULL,  -- color, role, emoji or boost
-    role_id INTEGER NOT NULL,  -- the emoji's id for an emoji, 0 for a boost, -1 for a color that's switched off
+    kind TEXT NOT NULL,  -- color, role, emoji, boost, hype, save for a streak, pied while nobody can throw another one, or one for each card style, like style:gold
+    role_id INTEGER NOT NULL,  -- the emoji's id for an emoji, -1 for a color that's switched off, 1 for the card style they use
     color INTEGER NOT NULL,
     until REAL,
     PRIMARY KEY (user_id, kind)
@@ -120,6 +132,18 @@ CREATE TABLE IF NOT EXISTS perks (  -- bought in the shop. until is empty for wh
 CREATE TABLE IF NOT EXISTS stakes (  -- what everyone in the heist has in it right now. Paid back if the bot stops halfway
     user_id INTEGER PRIMARY KEY,
     coins INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tickets (  -- for the next lottery draw
+    user_id INTEGER PRIMARY KEY,
+    count INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS bounties (  -- coins on someone's head. They go back to the payer if nobody gets them in time
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target INTEGER NOT NULL,
+    payer INTEGER NOT NULL,
+    coins INTEGER NOT NULL,
+    until REAL NOT NULL,
+    beaten TEXT NOT NULL DEFAULT '[]'  -- everyone the target won a duel from since
 );
 CREATE TABLE IF NOT EXISTS orders (  -- paid for, and waiting for qwotuh or a mod
     message_id INTEGER PRIMARY KEY,
@@ -134,13 +158,21 @@ PAY_STAKES = (  # back to their owners
     "UPDATE users SET coins = coins + (SELECT s.coins FROM stakes s WHERE s.user_id = users.user_id) "
     "WHERE user_id IN (SELECT user_id FROM stakes)"
 )
+PAID_DROP = "key = 'drop' AND json_extract(value, '$.by') IS NOT NULL"  # someone bought it in the shop
+PAY_DROP = (
+    f"UPDATE users SET coins = coins + (SELECT json_extract(value, '$.coins') FROM settings WHERE {PAID_DROP}) "
+    f"WHERE user_id = (SELECT json_extract(value, '$.by') FROM settings WHERE {PAID_DROP})"
+)
+EARN = "INSERT INTO users (user_id, coins) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET coins = coins + excluded.coins"
+TAKE = "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?"
 LINK_MINUTES = 30
 COPIES = 3  # backups kept next to the database
 # What is true right now. Bringing back an old copy must not repeat a live alert or forget a lockdown.
 CURRENT = {  # table and which rows
-    "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup', 'drop', 'heist') "
-                "OR key LIKE 'panel:%' OR key LIKE 'ticket:%'",
-    "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1", "perks": "1",
+    "settings": "key IN ('live', 'recap', 'hype', 'lockdown', 'videos', 'last_seen', 'last_backup', 'heist', 'lottery') "
+                "OR key LIKE 'panel:%' OR key LIKE 'ticket:%' OR key = 'drop' AND json_extract(value, '$.by') IS NULL",
+    "rooms": "1", "tempbans": "1", "stars": "1", "stickies": "1",
+    "perks": "kind != 'save'",  # those go with the streaks, or a used one would be gone while the streak is back to before that
 }
 
 
@@ -174,6 +206,10 @@ def prepare_copy(copy: Path, running: Path, before: float) -> None:
             then.execute("DELETE FROM reminders WHERE due <= ?", (before,))
             then.execute(PAY_STAKES)  # a heist that was going on when the copy was made
             then.execute("DELETE FROM stakes")
+            then.execute(PAY_DROP)
+            then.execute(f"DELETE FROM settings WHERE {PAID_DROP}")
+            # Made while he was live, it doesn't know who came later that day. So missing that stream costs nobody their streak.
+            then.execute("UPDATE settings SET value = json_set(value, '$.missed', 1000000000) WHERE key = 'streakday'")
         for table, which in CURRENT.items():
             try:
                 rows = now.execute(f"SELECT * FROM {table} WHERE {which}").fetchall()
@@ -348,8 +384,7 @@ class Database:
 
     async def spend(self, user_id: int, amount: int) -> bool:
         """Take earned coins, if there are enough. One statement, so no double spend."""
-        cur = await self.run("UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?", amount, user_id, amount)
-        return cur.rowcount == 1
+        return (await self.run(TAKE, amount, user_id, amount)).rowcount == 1
 
     async def pay(self, user_id: int, price: int) -> int | None:
         """Take the price for something in the shop, gift coins first. Returns how many of those it took, None if it's too much."""
@@ -362,6 +397,26 @@ class Database:
                 "UPDATE users SET coins = coins - ?, gifted = gifted - ? WHERE user_id = ?", (price - gifted, gifted, user_id))
             return gifted
 
+    async def styles(self, user_id: int) -> dict[str, bool]:
+        """The card styles someone has, and if it's the one they use."""
+        rows = await self.all("SELECT kind, role_id FROM perks WHERE user_id = ? AND kind LIKE 'style:%'", user_id)
+        return {row["kind"].partition(":")[2]: row["role_id"] == 1 for row in rows}
+
+    async def wear(self, user_id: int, style: str) -> None:
+        """Use this style from now on. They keep the others. Empty is the normal card."""
+        async with self.writing():
+            await self.conn.execute("UPDATE perks SET role_id = 0 WHERE user_id = ? AND kind LIKE 'style:%'", (user_id,))
+            if style:
+                await self.conn.execute("INSERT OR REPLACE INTO perks VALUES (?, ?, 1, 0, NULL)", (user_id, f"style:{style}"))
+
+    async def put_drop(self, drop: dict) -> bool:
+        """Remember what's out. Whoever bought it pays in the same step, and it's False if they can't."""
+        async with self.writing():
+            if drop.get("by") and (await self.conn.execute(TAKE, (drop["coins"], drop["by"], drop["coins"]))).rowcount != 1:
+                return False
+            await self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('drop', ?)", (json.dumps(drop),))
+            return True
+
     async def pay_drop(self, people: list[int]) -> int:
         """Split the coin drop that's out between these people, once. Returns what each got."""
         async with self.writing():
@@ -370,10 +425,7 @@ class Database:
                 return 0
             share = drop["coins"] // len(people)
             await self.conn.execute("DELETE FROM settings WHERE key = 'drop'")
-            await self.conn.executemany(
-                "INSERT INTO users (user_id, coins) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
-                "SET coins = coins + excluded.coins", [(user_id, share) for user_id in people],
-            )
+            await self.conn.executemany(EARN, [(user_id, share) for user_id in people])
             return share
 
     # --- heists: one at a time, so every stake belongs to the same one ---
@@ -384,9 +436,7 @@ class Database:
             await self.conn.execute("DELETE FROM stakes")
             paid = []
             for user_id in user_ids:
-                cur = await self.conn.execute(
-                    "UPDATE users SET coins = coins - ? WHERE user_id = ? AND coins >= ?", (bet, user_id, bet))
-                if cur.rowcount == 1:
+                if (await self.conn.execute(TAKE, (bet, user_id, bet))).rowcount == 1:
                     await self.conn.execute("INSERT INTO stakes VALUES (?, ?)", (user_id, bet))
                     paid.append(user_id)
             return paid
@@ -405,6 +455,86 @@ class Database:
             for which, args in [("", ())] if user_ids is None else [(" AND user_id = ?", (u,)) for u in user_ids]:
                 await self.conn.execute(PAY_STAKES + which, args)
                 await self.conn.execute("DELETE FROM stakes WHERE 1" + which, args)
+
+    # --- the lottery ---
+    async def buy_tickets(self, user_id: int, count: int, price: int, most: int) -> tuple[int, int]:
+        """Up to `most` for each person. Returns how many they got, none if it's too expensive, and how many they have now."""
+        async with self.writing():
+            row = await self.one("SELECT count FROM tickets WHERE user_id = ?", user_id)
+            have = row["count"] if row else 0
+            count = max(0, min(count, most - have))
+            if count and (await self.conn.execute(TAKE, (count * price, user_id, count * price))).rowcount != 1:
+                count = 0
+            if count:
+                await self.conn.execute(
+                    "INSERT INTO tickets VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET count = count + excluded.count", (user_id, count))
+            return count, have + count
+
+    async def tickets(self, here: Container[int]) -> tuple[int, int, int]:
+        """How many are in the pot, how many of those can still win, and how many people have those. Whoever left can't win."""
+        rows = await self.all("SELECT * FROM tickets")
+        can = [row["count"] for row in rows if row["user_id"] in here]
+        return sum(row["count"] for row in rows), sum(can), len(can)
+
+    async def draw_lottery(self, here: Container[int], price: int, start: int, least: int, following: int) -> dict:
+        """Pay the whole pot to one ticket of someone who's still here, and start over. With fewer than `least` people only the
+        date moves. Saves and returns when the next draw is, and who won."""
+        async with self.writing():
+            rows = await self.all("SELECT * FROM tickets")
+            can, state = [row for row in rows if row["user_id"] in here], {**(await self.get("lottery")), "draw": following}
+            if len(can) >= least:
+                [won] = random.SystemRandom().choices(can, [row["count"] for row in can])
+                sold = sum(row["count"] for row in rows)
+                others = [row["user_id"] for row in can if row is not won]
+                state |= {"told": False, "last": {
+                    "user": won["user_id"], "coins": start + sold * price, "had": won["count"], "sold": sold,
+                    "others": random.sample(others, min(11, len(others)))}}
+                await self.conn.execute(EARN, (won["user_id"], state["last"]["coins"]))
+                await self.conn.execute("DELETE FROM tickets")
+            await self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('lottery', ?)", (json.dumps(state),))
+            return state
+
+    # --- bounties ---
+    async def add_bounty(self, target: int, payer: int, coins: int, until: float) -> int:
+        """Returns how much is on their head now, or 0 if the payer doesn't have the coins."""
+        async with self.writing():
+            if (await self.conn.execute(TAKE, (coins, payer, coins))).rowcount != 1:
+                return 0
+            await self.conn.execute("INSERT INTO bounties (target, payer, coins, until) VALUES (?, ?, ?, ?)", (target, payer, coins, until))
+            return await self.bounty(target)
+
+    async def bounty(self, user_id: int, wins: int = 0) -> int:
+        """What's on someone's head, or only the part that was there while they beat this many people."""
+        return (await self.one(
+            "SELECT COALESCE(SUM(coins), 0) c FROM bounties WHERE target = ? AND json_array_length(beaten) >= ?", user_id, wins))["c"]
+
+    async def end_duel(self, winner: int, loser: int, bet: int, wins: int) -> tuple[int | None, int, int]:
+        """Move the bet, and the bounties that are decided by this. With 0 wins, they don't count. All at once, so nobody's coins
+        are gone if the bot stops. Returns who can't pay, and then nothing happened. Else what was on the loser's head, and what
+        was on the winner's own if they beat `wins` people by now."""
+        async with self.writing():
+            for player in (winner, loser):
+                if (await self.user(player))["coins"] < bet:
+                    return player, 0, 0
+            caught = kept = 0
+            if wins:
+                await self.conn.execute(
+                    "UPDATE bounties SET beaten = json_insert(beaten, '$[#]', ?) WHERE target = ? "
+                    "AND ? NOT IN (SELECT value FROM json_each(beaten))", (loser, winner, loser))
+                caught, kept = await self.bounty(loser), await self.bounty(winner, wins)
+                await self.conn.execute(
+                    "DELETE FROM bounties WHERE target = ? OR target = ? AND json_array_length(beaten) >= ?", (loser, winner, wins))
+            await self.conn.execute(TAKE, (bet, loser, bet))
+            await self.conn.execute(EARN, (winner, bet + caught + kept))
+            return None, caught, kept
+
+    async def end_bounties(self, now: float) -> list[aiosqlite.Row]:
+        """Give back the ones nobody collected in time. Returns those."""
+        async with self.writing():
+            rows = await self.all("SELECT * FROM bounties WHERE until <= ?", now)
+            await self.conn.executemany(EARN, [(row["payer"], row["coins"]) for row in rows])
+            await self.conn.executemany("DELETE FROM bounties WHERE id = ?", [(row["id"],) for row in rows])
+            return rows
 
     async def claim_daily(self, user_id: int, amount: int, cooldown: int = 86400) -> float:
         """Pay the daily reward. Returns 0 if paid, else the seconds left to wait."""
@@ -434,19 +564,26 @@ class Database:
         """Tie a TikTok account to whoever asked for the code. None if it can't be used."""
         async with self.writing():
             row = await self.one("SELECT user_id FROM link_codes WHERE code = ? AND expires > ?", code, time.time())
-            taken = await self.one("SELECT user_id FROM links WHERE tiktok_id = ?", tiktok_id)
+            taken = await self.one("SELECT user_id FROM tiktoks WHERE tiktok_id = ?", tiktok_id)
             if not row or (taken and taken["user_id"] != row["user_id"]):
                 return None
             await self.conn.execute("DELETE FROM link_codes WHERE code = ?", (code,))
             await self.conn.execute(
-                "INSERT INTO links VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
-                "SET tiktok_id = excluded.tiktok_id, handle = excluded.handle", (row["user_id"], tiktok_id, handle),
+                "INSERT INTO tiktoks VALUES (?, ?, ?) ON CONFLICT(tiktok_id) DO UPDATE SET handle = excluded.handle",
+                (tiktok_id, row["user_id"], handle),
             )
             return row["user_id"]
 
     async def linked(self, tiktok_id: str) -> int | None:
-        row = await self.one("SELECT user_id FROM links WHERE tiktok_id = ?", tiktok_id)
+        row = await self.one("SELECT user_id FROM tiktoks WHERE tiktok_id = ?", tiktok_id)
         return row["user_id"] if row else None
+
+    async def tiktoks(self, user_id: int) -> list[aiosqlite.Row]:
+        """Every TikTok account someone has linked, and d, the diamonds it gifted."""
+        return await self.all(
+            "SELECT t.tiktok_id, t.handle, COALESCE(SUM(g.diamonds), 0) d FROM tiktoks t LEFT JOIN gifts g USING (tiktok_id) "
+            "WHERE t.user_id = ? GROUP BY t.tiktok_id ORDER BY d DESC, t.handle", user_id,
+        )
 
     async def add_gift(
         self, key: str, stream: int, tiktok_id: str, handle: str, name: str, count: int, diamonds: int, photo: str = "",
@@ -462,12 +599,13 @@ class Database:
             return cur.rowcount == 1
 
     async def top_gifters(self, start: int = 0, end: int = 2**62, limit: int = -1) -> list[aiosqlite.Row]:
-        """Everyone who gifted in the streams from start until end, with the most first. who is set if they're linked."""
+        """Everyone who gifted in the streams from start until end, with the most first. who is set if they're linked, and then
+        all their accounts count together."""
         return await self.all(  # with a single MAX, SQLite takes the handle from that same row, so it's their newest
             "SELECT g.tiktok_id, g.handle, MAX(g.created) last, SUM(g.diamonds) d, l.user_id who, p.photo, "
             "SUM(CASE WHEN g.paid_to IS NULL THEN g.diamonds ELSE 0 END) waiting "
-            "FROM gifts g LEFT JOIN links l USING (tiktok_id) LEFT JOIN gifters p USING (tiktok_id) "
-            "WHERE g.stream >= ? AND g.stream < ? GROUP BY g.tiktok_id ORDER BY d DESC, last LIMIT ?", start, end, limit,
+            "FROM gifts g LEFT JOIN tiktoks l USING (tiktok_id) LEFT JOIN gifters p USING (tiktok_id) "
+            "WHERE g.stream >= ? AND g.stream < ? GROUP BY COALESCE(l.user_id, g.tiktok_id) ORDER BY d DESC, last LIMIT ?", start, end, limit,
         )
 
     async def pay_gifts(self, user_id: int, tiktok_id: str) -> int:
@@ -490,6 +628,35 @@ class Database:
 
     async def stream_diamonds(self, stream: int) -> int:
         return (await self.one("SELECT COALESCE(SUM(diamonds), 0) d FROM gifts WHERE stream = ?", stream))["d"]
+
+    # --- streaks ---
+    async def streak_day(self) -> dict:
+        return await self.get("streakday", streaks.NEW)
+
+    async def keep_time(self, count) -> None:
+        """Add to his newest stream day. count makes what it is now out of what it was."""
+        async with self.writing():
+            before = await self.streak_day()
+            if (now := count(before)) != before:
+                await self.conn.execute("INSERT OR REPLACE INTO settings VALUES ('streakday', ?)", (json.dumps(now),))
+
+    async def came(self, user_id: int, day: int) -> tuple[int, int, bool]:
+        """Someone showed up on this stream day. Returns their streak, what it paid and if it took their streak save.
+        Zeros if they were counted already."""
+        async with self.writing():
+            row = await self.one("SELECT * FROM streaks WHERE user_id = ?", user_id)
+            if row and row["last"] >= day:
+                return 0, 0, False
+            state = streaks.on_day(await self.streak_day(), day)
+            goes_on = bool(row) and streaks.goes_on(row["last"], state)
+            saved = bool(row) and not goes_on and streaks.goes_on(row["last"], state, saved=True) and (
+                await self.conn.execute("DELETE FROM perks WHERE user_id = ? AND kind = 'save'", (user_id,))).rowcount == 1
+            days = row["days"] + 1 if goes_on or saved else 1
+            await self.conn.execute(
+                "INSERT OR REPLACE INTO streaks VALUES (?, ?, ?, ?)", (user_id, day, days, max(days, row["best"] if row else 0)))
+            if coins := streaks.reward(days):
+                await self.conn.execute(EARN, (user_id, coins))
+            return days, coins, saved
 
     # --- moderation cases ---
     async def add_case(self, user_id: int, mod_id: int, action: str, reason: str) -> int:

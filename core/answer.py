@@ -11,6 +11,7 @@ from discord.ext import commands
 log = logging.getLogger("answer")
 PATIENCE = 1.5  # seconds
 ANSWERED = 40060  # what Discord says when it already has the first answer
+LOST = discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError  # when something can't be sent or changed
 
 
 class Late:
@@ -25,7 +26,7 @@ class Late:
         async with self.lock:
             try:
                 await self.first(self.response.defer, self.how)
-            except (discord.HTTPException, aiohttp.ClientError, OSError) as e:
+            except LOST as e:
                 log.warning("Discord didn't hear that the answer takes longer: %s", e)
 
     def done(self) -> bool:

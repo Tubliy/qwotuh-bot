@@ -21,7 +21,7 @@ SOFT, LOST, FLASH = (233, 224, 255), (248, 113, 113), (255, 250, 225)
 SLOTS = ("cherry", "lemon", "grapes", "bell", "diamond")
 DROPS = {
     "stack": CALM, "bag": ((29, 78, 216), (37, 99, 235)),
-    "group": ((14, 116, 144), (8, 145, 178)), "chest": ((190, 24, 93), (219, 39, 119)), "vault": ((24, 10, 56), (120, 72, 8)),
+    "group": ((14, 116, 144), (8, 145, 178)), "rain": ((3, 105, 161), (2, 132, 199)), "chest": ((190, 24, 93), (219, 39, 119)), "vault": ((24, 10, 56), (120, 72, 8)),
 }
 
 
@@ -324,20 +324,24 @@ def coins(t: float, start: float, many: int) -> list[tuple]:
 
 
 def standing(kind: str, squash: float = 1, hop: float = 0, lean: float = 0) -> list[tuple]:
-    """The closed drop on the floor, and its shadow."""
-    art = icon(f"drops/{kind}.png", 165)
+    """The closed drop on the floor, and its shadow. A cloud hangs in the air."""
+    art = icon(f"drops/{kind}.png", 190 if kind == "rain" else 165)
     if squash != 1:
-        art = art.resize((round(165 / squash ** .5), round(165 * squash)), Image.BILINEAR)
+        art = art.resize((round(art.width / squash ** .5), round(art.height * squash)), Image.BILINEAR)
     if lean:
         art = art.rotate(lean, Image.BILINEAR)
+    if kind == "rain":
+        return [(art, W // 2, 225 - hop)]
     shadow = oval(round(340 - hop * .4), 40, tuple(c // 2 for c in DROPS[kind][0]))
     return [(shadow, W // 2, FLOOR + 2), (art, W // 2, FLOOR + 5 - art.height - hop)]
 
 
-@lru_cache(maxsize=5)
+@lru_cache(maxsize=6)
 def fall(kind: str, name: str) -> bytes:
     """It falls in, bounces, and coins fly off. The last frame stays up until someone grabs it.
     The first one shows it too, for people who have moving pictures turned off."""
+    if kind == "rain":
+        return rain(name)
     back = small_rays(DROPS[kind])
     film = Film([back], [icon(f"drops/{kind}.png", 165), icon("games/qcoin.png", 42)], [GOLD, SOFT, INK, tuple(c // 2 for c in DROPS[kind][0])])
     land, line = .28, "Everyone who's in gets a share" if kind == "group" else "First to grab it keeps it"
@@ -350,6 +354,27 @@ def fall(kind: str, name: str) -> bytes:
             *(coins(since / .76, FLOOR - 90, 12) if 0 <= since < .84 else []), *standing(kind, squash, hop),
             *words(f"{name.capitalize()}!" if since >= 0 else "Coin drop!", GOLD, line, HALF, size),
         ])
+    return film.done()[0]
+
+
+def rain(name: str) -> bytes:
+    """A cloud slides in, and the coins that fall out of it stay on the floor."""
+    back, cloud, coin = small_rays(DROPS["rain"]), icon("drops/rain.png", 190), icon("games/qcoin.png", 46)
+    film = Film([back], [cloud, coin], [GOLD, SOFT, INK])
+    starts, many = .5, 30
+    for i in range(62):
+        t, fallen = i * STEP / 1000, []
+        for n in range(many):
+            since = t - starts - n * .035
+            row = 0 if n < 14 else 1 if n < 24 else 2  # they pile up
+            spot = (n * 5 % 14 - 6.5, (n - 14) * 3 % 10 - 4.5, (n - 24) * 5 % 6 - 2.5)[row]
+            floor = FLOOR + 4 - row * 34
+            if since > 0:
+                y = min(floor, 230 + 1500 * since * since)
+                fallen.append((coin, W // 2 + spot * (24 + 38 * min(1, (y - 230) / (floor - 230))), y))
+        x = between(t, (0, W // 2 - 420), (.3, W // 2 + 34), (.42, W // 2))
+        shake = 5 * math.sin(i * 1.7) if starts < t < starts + many * .035 else 0
+        film.move(back, [*fallen, (cloud, x + shake, 150), *words(f"{name.capitalize()}!", GOLD, "Everyone who's in gets a share", HALF)])
     return film.done()[0]
 
 

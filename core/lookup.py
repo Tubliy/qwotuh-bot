@@ -1,4 +1,4 @@
-"""Find channels and roles by name, ignoring emoji, separators and case."""
+"""Find channels and roles by name, ignoring emoji, separators and case. And write people's names."""
 import re
 
 import discord
@@ -23,6 +23,22 @@ def channel(guild: discord.Guild, key: str) -> discord.TextChannel | None:
         if found := next((c for c in guild.text_channels if plain(c.name) == name), None):
             return found
     return None
+
+
+def name(user, staff: bool = False) -> str:
+    """Instead of a tag, in anything that doesn't ping them. Discord only sends the name along with a ping, so without one
+    phones show @unknown-user. Staff also get the username, because display names change."""
+    shown = user.name if "/" in user.display_name else user.display_name  # nobody's name becomes a link
+    return f"**{discord.utils.escape_markdown(shown)}**" + (f" ({discord.utils.escape_markdown(user.name)})" if staff else "")
+
+
+def names(guild: discord.Guild, text: str, staff: bool = False) -> str:
+    """The same text with names where the tags were."""
+    def swap(tag: re.Match) -> str:
+        if member := guild.get_member(int(tag[1])):
+            return name(member, staff)
+        return f"{tag[0]} (`{tag[1]}`)" if staff else "**someone who left**"
+    return re.sub(r"<@!?(\d+)>", swap, text)
 
 
 ALIASES = {plain(r.name): [plain(a) for a in r.aliases] for r in ROLES}

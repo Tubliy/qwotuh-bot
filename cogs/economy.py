@@ -3,6 +3,7 @@ import asyncio
 import io
 import random
 import time
+from contextlib import suppress
 from functools import partial
 
 import aiohttp
@@ -12,12 +13,11 @@ from discord.ext import commands
 
 from cogs.games import NOT_ENOUGH, stage
 from cogs.shop import theirs
-from core import board_art, cards, config, drawing, lookup, stash_art
-from core.answer import Press
+from core import board_art, cards, config, drawing, lookup, stash_art, streak_art, wheel_art
+from core.answer import LOST, Press
 
 EARN, EARN_EVERY = 100, 60  # coins, and the seconds in between
 FACES = 40  # how many profile pictures to keep. About 70 KB each
-DAILY = (1000, 2000, 2500, 3000, 3500, 4000, 5000, 6000)
 
 LEVEL_ROLES = (5, 10, 25, 50)
 QCOIN = config.ROOT / "assets" / "roles" / "qcoin.png"  # for people whose profile picture can't be loaded
@@ -165,25 +165,37 @@ class Economy(commands.Cog):
         """See a level and how far the next one is."""
         await ctx.defer()
         member = member or ctx.author
+        worn = next((style for style, on in (await self.bot.db.styles(member.id)).items() if on), "")
+        await ctx.send(file=await self.card(member, worn))
+
+    async def card(self, member: discord.Member, style: str) -> discord.File:
         data = await self.bot.db.user(member.id)
         xp = data["xp"]
-        place = next((i for i, (m, _) in enumerate(await self.ranking(ctx.guild, "xp"), 1) if m.id == member.id), None)
+        place = next((i for i, (m, _) in enumerate(await self.ranking(member.guild, "xp"), 1) if m.id == member.id), None)
         level = level_for(xp)
         have, need = xp - xp_for(level), xp_for(level + 1) - xp_for(level)
-        avatar = await self.photo(member)
-        picture = await drawing.draw(partial(
-            cards.rank, avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["total"],
+        avatar, days = await self.photo(member), (await self.bot.get_cog("Streaks").of(member.id))["days"]
+        picture = await drawing.draw(lambda: cards.rank(
+            avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["total"],
+            (streak_art.small(days, 68), f"{days:,}") if days else None, style,
         ))
-        await ctx.send(file=discord.File(picture, "rank.png"))
+        return discord.File(picture, "rank.png")
 
     @commands.hybrid_command()
     async def daily(self, ctx):
-        """Claim your daily coins."""
-        amount = random.choice(DAILY)
+        """Spin the wheel for your daily coins."""
+        amount, games = random.choice(wheel_art.PRIZES), self.bot.get_cog("Games")
         wait = await self.bot.db.claim_daily(ctx.author.id, amount)
         if wait:
             return await ctx.send(f"Already claimed. Come back <t:{int(time.time() + wait)}:R>.", ephemeral=True)
-        await ctx.send(f"You got **{amount:,}** {config.COIN}")
+        show, says = stage(ctx.send), "🎡 **Spinning the wheel...**"
+        with suppress(*LOST):  # they're paid, so the wheel has to come
+            await show(content=says)  # drawing it takes the host a moment
+        what = (await self.photo(ctx.author), cards.printable(ctx.author.display_name, ctx.author.name), amount,
+                random.uniform(-wheel_art.NEAR, wheel_art.NEAR), await games.line(ctx.author.id))
+        await games.reveal(
+            show, partial(wheel_art.spin, *what), partial(wheel_art.spun, *what),
+            f"You got **{amount:,}** {config.COIN}\nYour next spin is <t:{int(time.time()) + 86400}:R>.", says=says)
 
     @commands.hybrid_command()
     async def give(self, ctx, member: discord.Member, amount: commands.Range[int, 1]):

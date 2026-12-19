@@ -78,7 +78,7 @@ class Community(commands.Cog):
                     if video:  # Discord only shows a player for a plain link, never inside an embed
                         name = discord.utils.escape_markdown(message.author.display_name)
                         said = discord.utils.escape_markdown(LINK.sub("", full_text(message)).strip())
-                        said = EMOJI.sub(lambda m: m[0].replace("\\", ""), said)[:700]
+                        said = lookup.names(message.guild, EMOJI.sub(lambda m: m[0].replace("\\", ""), said)[:700])
                         text += f" by **{name}** ([go to message](<{message.jump_url}>))\n{said}\n{video}"
                     post = await board.send(
                         text, embed=None if video else self.highlight(message),
@@ -128,7 +128,7 @@ class Community(commands.Cog):
     @staticmethod
     def highlight(message: discord.Message) -> discord.Embed:
         files = all_files(message)
-        embed = discord.Embed(description=full_text(message)[:4000], color=config.AMBER, timestamp=message.created_at)
+        embed = discord.Embed(description=lookup.names(message.guild, full_text(message))[:4000], color=config.AMBER, timestamp=message.created_at)
         embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
         embed.add_field(name="", value=f"[Go to message]({message.jump_url})")
         image = next((a.url for a in files if (a.content_type or "").startswith("image/")), None)
@@ -145,7 +145,7 @@ class Community(commands.Cog):
         channel = lookup.channel(ctx.guild, "suggestions")
         if not channel:
             raise commands.BadArgument("There's no video-ideas channel yet.")
-        embed = discord.Embed(title="Suggestion", description=idea, color=config.VIOLET)
+        embed = discord.Embed(title="Suggestion", description=lookup.names(ctx.guild, idea), color=config.VIOLET)
         embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
         await ctx.defer(ephemeral=True)
         post = await channel.send(embed=embed)

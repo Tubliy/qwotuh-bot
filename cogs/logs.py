@@ -55,7 +55,7 @@ class Logs(commands.Cog):
         channel = lookup.channel(guild, key)
         if not channel:
             return
-        embed = discord.Embed(title=title, description=text[:4000], color=color, timestamp=discord.utils.utcnow())
+        embed = discord.Embed(title=title, description=lookup.names(guild, text, staff=True)[:4000], color=color, timestamp=discord.utils.utcnow())
         try:
             await channel.send(ping, embed=embed, view=view, allowed_mentions=discord.AllowedMentions(roles=bool(ping), users=False))
         except discord.HTTPException as e:
@@ -115,7 +115,7 @@ class Logs(commands.Cog):
         note = f"\n⚠️ New account, made {age} days ago" if age < NEW_ACCOUNT_DAYS else ""
         cases = (await self.bot.db.one("SELECT COUNT(*) n FROM cases WHERE user_id = ?", member.id))["n"]
         note += f"\n⚠️ Has {cases} earlier case{'s' if cases > 1 else ''}. See `/history`" if cases else ""
-        await self.write(member.guild, "Member joined", f"{member.mention} ({member}){note}", config.GREEN)
+        await self.write(member.guild, "Member joined", f"{lookup.name(member, staff=True)}{note}", config.GREEN)
 
     def is_raid(self, now: float) -> bool:
         self.joins.append(now)
@@ -128,7 +128,7 @@ class Logs(commands.Cog):
     async def on_member_remove(self, member: discord.Member):
         if self.bot.is_home(member.guild):
             roles = ", ".join(r.name for r in member.roles if not r.is_default()) or "none"
-            await self.write(member.guild, "Member left", f"{member.mention} ({member})\nRoles: {roles}")
+            await self.write(member.guild, "Member left", f"{lookup.name(member, staff=True)}\nRoles: {roles}")
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):

@@ -79,8 +79,8 @@ class Moderation(commands.Cog):
         case = await self.bot.db.add_case(user.id, mod.id, action, reason)
         if channel := lookup.channel(guild, "modlog"):
             embed = discord.Embed(title=f"Case {case}: {action}", color=config.AMBER, timestamp=discord.utils.utcnow())
-            embed.add_field(name="Member", value=f"<@{user.id}> (`{user.id}`)")
-            embed.add_field(name="By", value=f"<@{mod.id}>")
+            embed.add_field(name="Member", value=f"{lookup.name(user, staff=True) if getattr(user, 'name', '') else f'<@{user.id}>'} (`{user.id}`)")
+            embed.add_field(name="By", value=lookup.names(guild, f"<@{mod.id}>", staff=True))
             embed.add_field(name="Reason", value=reason[:1000], inline=False)
             await channel.send(embed=embed)
         return case
@@ -338,7 +338,8 @@ class Moderation(commands.Cog):
                 try:
                     await guild.unban(user, reason="Temporary ban is over")
                     if channel := lookup.channel(guild, "modlog"):
-                        await channel.send(f"<@{user.id}>'s temporary ban is over.", allowed_mentions=discord.AllowedMentions.none())
+                        who = lookup.name(await self.bot.fetch_user(user.id), staff=True)
+                        await channel.send(f"{who} can join again, because their temporary ban is over.", allowed_mentions=discord.AllowedMentions.none())
                 except discord.NotFound:
                     pass  # already unbanned by hand
                 except discord.HTTPException as e:
@@ -395,7 +396,8 @@ class Moderation(commands.Cog):
         await self.bot.db.run("DELETE FROM cases WHERE id = ?", case)
         if channel := lookup.channel(ctx.guild, "modlog"):
             await channel.send(
-                f"{ctx.author.mention} removed case {case} ({row['action']}) from <@{row['user_id']}>: {row['reason'][:500]}",
+                lookup.names(ctx.guild, f"{ctx.author.mention} removed case {case} ({row['action']}) from <@{row['user_id']}>: ", staff=True)
+                + row["reason"][:500],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         await ctx.send(f"Case {case} removed.", ephemeral=True)
@@ -418,7 +420,7 @@ class Moderation(commands.Cog):
         gone = await ctx.channel.purge(limit=amount if not member else 500, check=wanted)
         if channel := lookup.channel(ctx.guild, "modlog"):
             await channel.send(
-                f"{ctx.author.mention} cleared {len(gone)} messages in {ctx.channel.mention}.",
+                f"{lookup.name(ctx.author, staff=True)} cleared {len(gone)} messages in {ctx.channel.mention}.",
                 allowed_mentions=discord.AllowedMentions.none(),
             )
         await ctx.send(f"Deleted {len(gone)} messages.", ephemeral=True)
@@ -565,9 +567,9 @@ class Moderation(commands.Cog):
         if not new.rowcount:
             return await interaction.followup.send("You already reported that one.", ephemeral=True)
         first = (await self.bot.db.one("SELECT COUNT(*) n FROM reports WHERE message_id = ?", message.id))["n"] == 1
-        embed = discord.Embed(title="Reported message", description=full_text(message)[:3500] or "*No text*", color=0xEF4444)
-        embed.add_field(name="Author", value=message.author.mention)
-        embed.add_field(name="Reported by", value=interaction.user.mention)
+        embed = discord.Embed(title="Reported message", description=lookup.names(interaction.guild, full_text(message), staff=True)[:3500] or "*No text*", color=0xEF4444)
+        embed.add_field(name="Author", value=lookup.name(message.author, staff=True))
+        embed.add_field(name="Reported by", value=lookup.name(interaction.user, staff=True))
         embed.add_field(name="Where", value=f"[{message.channel.mention}]({message.jump_url})")
         mods = lookup.role(interaction.guild, config.MOD_ROLE)
         files = []

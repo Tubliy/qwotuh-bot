@@ -8,7 +8,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.games import stage
-from core import ball_art, config, pp_art
+from core import ball_art, config, lookup, pp_art
 
 BEATS = {"rock": "scissors", "paper": "rock", "scissors": "paper"}
 ANSWERS = (
@@ -53,7 +53,7 @@ class Fun(commands.Cog):
         if self.bot.get_cog("Moderation").blocked(question):
             raise commands.BadArgument("I'm not repeating that.")
         await ctx.defer()
-        (mood, answer), asked = random.choice(ANSWERS), f"> {question}"
+        (mood, answer), asked = random.choice(ANSWERS), f"> {lookup.names(ctx.guild, question)}"
         quiet = partial(ctx.send, allowed_mentions=discord.AllowedMentions.none())  # or the bot could be made to ping people
         await self.bot.get_cog("Games").reveal(
             stage(quiet), partial(ball_art.shake, answer, mood), partial(ball_art.shaken, answer, mood), f"{asked}\n🎱 {answer}.", says=asked)

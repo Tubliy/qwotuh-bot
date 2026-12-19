@@ -105,14 +105,14 @@ ROLES = (
     Ro("Legend Supporter", 0xFF7A59, "🌟", "legend.png", True),
     Ro("Super Supporter", 0xFBBF24, "💖", "super.png", True),
     Ro("Supporter", 0xFDE68A, "💜", "supporter.png", True),
-    Ro("Level 50", 0xF472B6, "🔥"),
-    Ro("Level 25", 0xC084FC, "⚔️"),
-    Ro("Level 10", 0x818CF8, "🎯"),
-    Ro("Level 5", 0x60A5FA, "🎮"),
+    Ro("Level 50", 0xF472B6, "🔥", "level-50.png"),
+    Ro("Level 25", 0xC084FC, "⚔️", "level-25.png"),
+    Ro("Level 10", 0x818CF8, "🎯", "level-10.png"),
+    Ro("Level 5", 0x60A5FA, "🎮", "level-5.png"),
     Ro("Viewers", 0xA78BFA, "🎧", "viewer.png", True, ("viewer", "member", "members", "chads")),
     Ro("Live Pings", 0, "🔴", "live.png", aliases=("notifications", "live ping", "stream pings")),
-    Ro("Event Pings", 0, "🎁", aliases=("giveaway pings",)),
-    Ro("Clip Pings", 0, "🎬"),
+    Ro("Event Pings", 0, "🎁", "event.png", aliases=("giveaway pings",)),
+    Ro("Clip Pings", 0, "🎬", "clip.png"),
 )
 
 # New roles with these names go above everyone else. The rest go just above Viewers.

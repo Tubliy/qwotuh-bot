@@ -26,24 +26,28 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 from TikTokLive.events import CommentEvent, GiftEvent
 
 import qwotuhbot
+from cogs.bounties import CRIMES, Bounties
 from cogs.community import Community
-from cogs.drops import CHANNELS, EVERY, GAP, GOLDEN, KINDS, MESSAGES, SHARE, STAYS, Drops, Grab
+from cogs.drops import CHANNELS, EVERY, GAP, GOLDEN, KINDS, MESSAGES, SHARE, SHARED, STAYS, Drops, Grab
 from cogs.economy import FACES, Board, Economy, level_for, xp_for
 from cogs.fun import ANSWERS, Fun, rps_result
-from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, Duel, Games, slot_payout
-from cogs.gifts import Gifts
+from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, WINS, Duel, Games, slot_payout
+from cogs.gifts import EVERY as EVERY_TIKTOK, LINES, MOST, Gifts
 from cogs.giveaways import Giveaways
-from cogs import heists
+from cogs import heists, lottery
 from cogs.health import DAILY_MAX, NEEDED, Health
 from cogs.live import BLIND_ROUNDS, Live
 from cogs.logs import Logs, RAID_JOINS
+from cogs.lottery import Lottery
 from cogs.moderation import COPY_CHANNELS, Moderation, load_words, parse_duration
 from cogs.server import Server, channel_changes, describe, plan, role_order
-from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, TABS, Shop, ShopButton, clean_name, read_color, small_picture
+from cogs.shop import COLORS, ITEMS, PRESTIGE_PRICE, ROLE_LIMIT, SHELF, TABS, Shop, ShopButton, clean_name, read_color, small_picture
+from cogs.shows import HYPE, WORDS, Shows
+from cogs.streaks import Streaks
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
-from core import answer, ball_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, pp_art, shop_art, social_art, stash_art
+from core import answer, ball_art, bounty_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, lottery_art, pp_art, shop_art, show_art, social_art, stash_art, streak_art, streaks, wheel_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
 from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, TikTok, read_avatar, read_fans, read_room, read_videos, step
@@ -438,7 +442,7 @@ def with_gifts(test):
             role = MagicMock(id=i)
             role.name = name
             roles.append(role)
-        member = MagicMock(roles=[], add_roles=AsyncMock())
+        member = MagicMock(roles=[], add_roles=AsyncMock(), display_name="Kay_")
         guild = MagicMock(text_channels=[channel], roles=roles)
         guild.get_member.return_value = member
         user = MagicMock(send=AsyncMock())
@@ -548,6 +552,115 @@ def test_everything_in_a_gift_or_chat_message_can_be_read():
             kind.parse(b"")
             todo += kind._betterproto.cls_by_field.values()
     assert len(seen) > 100
+
+
+def test_every_gift_is_said_without_burying_the_chat():
+    async def check(cog, db, channel, member):
+        post = NS(edit=AsyncMock())
+        channel.send.return_value = post
+        assert await db.use_link_code(await db.new_link_code(1), "7", "user7") == 1
+        with patch("cogs.gifts.time.monotonic", return_value=1000):
+            await cog.on_gift(gift(7, msg=1))  # a single Rose
+            first = channel.send.call_args.args[0]
+            assert first == f"🎁 **user7** sent 1x Rose. **Kay\\_** gets {config.COINS_PER_DIAMOND} {config.COIN}"
+            await cog.on_gift(gift(7, count=4, msg=2))
+            await cog.on_gift(gift(8, count=2, msg=3))
+        assert channel.send.await_count == 1
+        says = post.edit.call_args.kwargs["content"]
+        assert "**user7** sent 5x Rose" in says and "**user8** sent 2x Rose" in says and says.count("🎁") == 2 and "`/link`" in says
+        with patch("cogs.gifts.time.monotonic", return_value=1100):  # later it's a new message, so it's seen
+            await cog.on_gift(gift(7, msg=4))
+            assert channel.send.await_count == 2 and "sent 1x Rose" in channel.send.call_args.args[0]
+            await asyncio.gather(*(cog.on_gift(gift(20 + n, msg=20 + n)) for n in range(12)))  # all at once
+        texts = [c.args[0] for c in channel.send.call_args_list] + [c.kwargs["content"] for c in post.edit.call_args_list]
+        assert channel.send.await_count == 3 and max(t.count("🎁") for t in texts) == LINES and all(any(f"user{20 + n}**" in t for t in texts) for n in range(12))
+        with patch("cogs.gifts.time.monotonic", return_value=1200):
+            await cog.on_gift(gift(9, msg=50))
+            post.edit.side_effect = discord.NotFound(NS(status=404, reason="gone"), "gone")  # a mod deleted it
+            await cog.on_gift(gift(9, msg=51))
+            await cog.on_gift(gift(9, msg=52))
+            assert channel.send.await_count == 6 and "**user9** sent 3x Rose" in channel.send.call_args.args[0]  # none of them got lost
+        await cog.on_gift(gift(9, diamonds=config.GIFT_SHOUT_MIN, msg=60))  # a big one stands on its own
+        assert channel.send.await_count == 7 and channel.send.call_args.args[0].count("🎁") == 1
+        assert all(c.kwargs["allowed_mentions"].to_dict() == {"parse": []} for c in (*channel.send.call_args_list, *post.edit.call_args_list))
+        assert not any("<@" in text for text in texts)  # without a ping that's @unknown-user on a phone
+        showtime = cog.thanks("a_b", "FEST Showtime!", 1, 2999, None)
+        assert showtime.startswith("🎁 **a\\_b** sent 1x FEST Showtime! 74,975")
+        longest = cog.thanks("_" * 24, "W" * 40, 99_999, 10**6, 1).replace("<@1>", f"**{'|_' * 32}**")
+        assert (len(longest) + 1) * LINES < 1900  # Discord takes 2,000 letters
+    with_gifts(check)
+
+
+def test_names_instead_of_tags_where_nobody_is_pinged():
+    people = {1: NS(name="kay", display_name="Kay *_*"), 2: NS(name="spam.er", display_name="discord.gg/abc")}
+    guild = NS(get_member=people.get)
+    assert lookup.names(guild, "<@1> and <@!2>, not <@&1> or <#1>") == r"**Kay \*\_\*** and **spam.er**, not <@&1> or <#1>"
+    assert lookup.names(guild, "<@3> won") == "**someone who left** won"
+    assert lookup.names(guild, "<@1> banned <@3>", staff=True) == r"**Kay \*\_\*** (kay) banned <@3> (`3`)"
+
+
+def test_gift_message_that_fails_is_tried_again():
+    async def check(cog, db, channel, member):
+        channel.send.side_effect = [forbidden(), NS(edit=AsyncMock())]
+        for n in (1, 2):
+            await cog.on_gift(gift(7, msg=n))
+        assert channel.send.await_count == 2 and "sent 2x Rose" in channel.send.call_args.args[0]
+        assert await db.stream_diamonds(5000) == 2
+    with_gifts(check)
+
+
+def test_several_tiktoks_count_together():
+    async def check(cog, db, channel, member):
+        for sender, diamonds, msg in (("7", 10, 1), ("8", 30, 2), ("9", 35, 3)):
+            await cog.on_gift(gift(int(sender), diamonds, msg=msg))
+        for sender in ("7", "8"):
+            await cog.take_comment(sender, f"user{sender}", f"link {await db.new_link_code(1)}")
+        assert [(t["handle"], t["d"]) for t in await db.tiktoks(1)] == [("user8", 30), ("user7", 10)]
+        mine = await db.user(1)
+        assert mine["gifted"] == 40 * config.COINS_PER_DIAMOND and mine["diamonds"] == 40
+        assert [(r["who"], r["d"]) for r in await db.top_gifters()] == [(1, 40), (None, 35)]  # on their own, neither beats user9
+        assert mine["coins"] == 600  # the watch bonus and the minute of chatting are once, not once for each account
+        await cog.on_gift(gift(7, 100, msg=4))
+        assert (await db.user(1))["diamonds"] == 140 and (await db.top_gifters())[0]["d"] == 140
+
+        ctx = NS(author=NS(id=1), send=AsyncMock())
+        await Gifts.link.callback(cog, ctx)
+        says = ctx.send.call_args.args[0]
+        assert "**@user7**: 110" in says and "**@user8**: 30" in says and "**140**" in says and "add another" in says and ctx.send.call_args.kwargs["ephemeral"]
+        await Gifts.unlink.callback(cog, ctx)
+        assert "Which one" in ctx.send.call_args.args[0] and len(await db.tiktoks(1)) == 2
+        press = NS(user=NS(id=1))
+        assert [c.name for c in await cog.which(press, "")] == ["@user7", "@user8", "All of them"] and [c.value for c in await cog.which(press, "@USER8")] == ["8", EVERY_TIKTOK]
+        await Gifts.unlink.callback(cog, ctx, "@User7")
+        assert await db.linked("7") is None and await db.linked("8") == 1 and "user7" in ctx.send.call_args.args[0] and "user8" not in ctx.send.call_args.args[0]
+        for n in range(20, 20 + MOST - 1):
+            assert await db.use_link_code(await db.new_link_code(1), str(n), f"user{n}") == 1
+        await Gifts.link.callback(cog, ctx)
+        assert "the most" in ctx.send.call_args.args[0] and not await db.all("SELECT * FROM link_codes")
+        await Gifts.unlink.callback(cog, ctx, EVERY_TIKTOK)
+        assert not await db.tiktoks(1) and await db.user(1)
+        await Gifts.unlink.callback(cog, ctx, "x")
+        assert "don't have" in ctx.send.call_args.args[0]
+    with_gifts(check)
+
+
+def test_links_from_before_are_kept(tmp_path):
+    async def go():
+        file = tmp_path / "bot.db"
+        old = sqlite3.connect(file)
+        old.execute("CREATE TABLE links (user_id INTEGER PRIMARY KEY, tiktok_id TEXT NOT NULL UNIQUE, handle TEXT NOT NULL)")
+        old.executemany("INSERT INTO links VALUES (?, ?, ?)", [(1, "7", "a"), (2, "8", "b")])
+        old.commit()
+        old.close()
+        for _ in range(2):  # and after another restart
+            db = Database(file)
+            await db.connect()
+            assert [tuple(r) for r in await db.all("SELECT * FROM tiktoks ORDER BY user_id")] == [("7", 1, "a"), ("8", 2, "b")]
+            if _ == 0:
+                await db.run("DELETE FROM tiktoks WHERE user_id = 2")
+                await db.run("INSERT INTO tiktoks VALUES ('8', 2, 'b')")
+            await db.close()
+    asyncio.run(go())
 
 
 def test_link_codes_are_single_use_and_expire():
@@ -970,7 +1083,7 @@ def test_top_gifters_without_a_picture_lists_everyone_shown():
     on_stream(check)
 
 
-def test_linked_gifters_are_mentioned_and_those_who_left_are_not():
+def test_linked_gifters_have_their_name_and_those_who_left_their_tiktok():
     async def check(him, db):
         him.members[1] = member = MagicMock(id=1, display_name="Kay", roles=[])
         him.cogs["Economy"] = NS(photo=AsyncMock(return_value=b"discord"))
@@ -980,7 +1093,7 @@ def test_linked_gifters_are_mentioned_and_those_who_left_are_not():
         with patch("cogs.gifts.board_art.board", return_value=b"x") as draw:
             await him.check(2)
         text = him.sent[0].text
-        assert "🥇 <@1>: 10" in text and "🥈 **@user8**: 5" in text and "<@2>" not in text
+        assert "🥇 **Kay**: 10" in text and "🥈 **@user8**: 5" in text and "<@" not in text
         assert f"-# {config.COINS_PER_DIAMOND} Q Coins are unclaimed" in text  # only user9's, the other two got theirs
         people = draw.call_args.args[0]
         assert [p["name"] for p in people] == ["Kay", "user8", "user9"] and people[0]["avatar"] == b"discord"
@@ -1080,12 +1193,416 @@ def test_room_is_read_along_with_the_live_check():
     asyncio.run(go())
 
 
+class Regulars(Streamer):
+    """People with a linked TikTok who come to his streams, with the bot in the live."""
+    def __init__(self, db):
+        super().__init__(db)
+        self.cogs |= {"Economy": NS(chat=AsyncMock()), "Streaks": Streaks(self.bot)}
+        self.out, self.channel.name = False, "stream-chat"
+
+    def start_bot(self):
+        super().start_bot()
+        self.cogs["Gifts"] = self.cog
+
+        async def join(_):
+            self.cog.client = None if self.out else NS(connected=True, room_id="", disconnect=AsyncMock(), web=NS(close=AsyncMock()))
+        self.cog.join.side_effect = join
+
+    async def check(self, hours=0.0, every=5 * 60):
+        self.cogs["Live"].last = {"tiktok": self.live}
+        await super().check(hours, every)
+
+    async def on(self, hours, chatting=(), gifting=(), already=0):
+        self.live, self.began = True, self.now - already * HOUR
+        await self.check(.05, every=60)
+        for who in chatting:
+            await self.cog.take_comment(str(who), f"user{who}", "hi")
+        for who in gifting:
+            await self.cog.on_gift(gift(who, msg=next(self.ids)))
+        await self.check(hours, every=60)
+        self.live = False
+        await self.check(.1, every=60)
+
+    async def evening(self, *who, hours=1, gifting=()):
+        """The next day's stream."""
+        self.now += 24 * HOUR - (self.now - NINE_PM) % (24 * HOUR)
+        await self.on(hours, who, gifting)
+
+    async def days(self, who) -> int:
+        return (await self.cogs["Streaks"].of(who))["days"]
+
+
+def with_regulars(test):
+    async def go():
+        async with fresh_db() as db:
+            him = Regulars(db)
+            for who in (1, 2, 3):
+                assert await db.use_link_code(await db.new_link_code(who), str(who), f"user{who}") == who
+            with patch("time.time", lambda: him.now):
+                await test(him, db)
+    asyncio.run(go())
+
+
+def test_streak_rewards():
+    assert [n for n in range(45) if streaks.reward(n)] == [3, 5, 10, 20, 30, 40]
+    assert [streaks.reward(n) for n in (3, 5, 10, 20, 40)] == [2_500, 5_000, 15_000, 25_000, 25_000]
+    assert [streaks.next_reward(n) for n in (0, 2, 3, 5, 10, 19, 20)] == [3, 3, 5, 10, 20, 20, 30]
+
+
+def test_streak_grows_and_pays():
+    async def check(him, db):
+        him.members[1] = MagicMock(id=1, display_name="Kay", roles=[])
+        for day in range(1, 11):
+            await him.evening(1, *([2] if day != 4 else []), gifting=[3])  # a gift is showing up too
+            assert [await him.days(1), await him.days(3)] == [day, day]
+            if day == 4:
+                assert (await him.cogs["Streaks"].of(2))["best"] == 3
+        assert await him.days(2) == 6
+        bonus = 500  # for the first message of each stream
+        assert (await db.user(1))["coins"] == 10 * bonus + 22_500
+        assert (await db.user(2))["coins"] == 9 * bonus + 2 * 2_500 + 5_000
+        assert (await db.user(3))["coins"] == 22_500 and (await db.user(3))["gifted"] == 10 * config.COINS_PER_DIAMOND
+        said = [p.text for p in him.sent if "in a row" in p.text]
+        assert len(said) == 9 and said[0] == f"🔥 **Kay** showed up to **3 streams in a row** and earned 2,500 {config.COIN}"
+    with_regulars(check)
+
+
+def test_streams_on_one_day_are_one_for_a_streak():
+    async def check(him, db):
+        await him.evening(1, 2)
+        await him.evening(1)
+        await him.check(.5, every=60)
+        assert await him.days(2) == 1  # he can still come back
+        await him.on(1, [1, 2])  # and he did, a bit later
+        assert [await him.days(1), await him.days(2)] == [2, 2]
+        await him.evening(1, 2)
+        assert [await him.days(1), await him.days(2)] == [3, 3]
+    with_regulars(check)
+
+
+def test_missed_stream_ends_a_streak():
+    async def check(him, db):
+        await him.evening(1, 2)
+        await him.evening(1, 2)
+        him.now += 20 * 24 * HOUR  # a break of his own costs nobody anything
+        await him.evening(1)
+        assert [await him.days(1), await him.days(2)] == [3, 2]
+        await him.check(1.5, every=600)  # he's really done now
+        assert [await him.days(1), await him.days(2)] == [3, 0]
+        await him.evening(1, 2)
+        assert [await him.days(1), await him.days(2)] == [4, 1]
+        assert (await him.cogs["Streaks"].of(2))["best"] == 2
+    with_regulars(check)
+
+
+def test_stream_nobody_could_be_counted_on_costs_no_streak():
+    async def check(him, db):
+        await him.evening(1, 2, 3)
+        await him.evening(1, 2, 3)
+        await him.evening(1, hours=.2)  # on for a moment
+        await him.check(3, every=600)
+        assert [await him.days(1), await him.days(2)] == [3, 2]
+        him.out = True  # TikTok doesn't let the bot in
+        await him.evening(hours=3)
+        him.out = False
+        await him.evening(2, hours=2)
+        assert [await him.days(1), await him.days(2), await him.days(3)] == [3, 3, 2]
+        him.now += 24 * HOUR
+        him.start_bot()  # it was off for the first two of four hours
+        await him.on(2, [3], already=2)
+        await him.evening(1, 2, 3)
+        assert [await him.days(1), await him.days(2), await him.days(3)] == [1, 4, 2]  # whoever missed the real one started over
+    with_regulars(check)
+
+
+def test_restarting_the_bot_keeps_streaks_and_still_counts_the_stream():
+    async def check(him, db):
+        await him.evening(1, 2)
+        him.now += 22 * HOUR
+        him.live, him.began = True, him.now
+        for _ in range(4):
+            await him.check(.4, every=60)
+            him.now += 90
+            him.start_bot()
+        await him.check(.05, every=60)
+        await him.cog.take_comment("1", "user1", "hi")
+        await him.cog.take_comment("1", "user1", "hi again")
+        him.live = False
+        await him.check(2, every=60)
+        assert [await him.days(1), await him.days(2)] == [2, 0]
+    with_regulars(check)
+
+
+def test_old_backup_never_ends_a_streak(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        try:
+            for day in (1, 2):
+                await db.set("streakday", {**streaks.on_day(await db.streak_day(), day), "heard": 9999})
+                await db.came(1, day)
+            copy = (await db.backup()).read_bytes()
+            for day in (3, 4, 5):
+                await db.set("streakday", {**streaks.on_day(await db.streak_day(), day), "heard": 9999})
+            await db.restore(copy)
+            assert await db.came(1, 6) == (3, 2_500, False)
+            assert await db.came(1, 6) == (0, 0, False)
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+def test_second_stream_the_bot_never_saw_costs_no_streak():
+    async def check(him, db):
+        for blocked in (False, True, None):  # the bot is off for it, TikTok doesn't say if he's live, or there was none
+            for _ in range(3):
+                await him.evening(1, 2)
+            there, before = await him.days(1), await him.days(2)
+            await him.evening(1, hours=.75)  # 2 comes to the second one, later that evening
+            if blocked:
+                him.live = None
+                await him.check(3, every=60)
+            elif blocked is False:
+                him.now += 3 * HOUR
+                him.start_bot()
+            him.live = False
+            await him.check(2, every=60)
+            assert await him.days(2) == (0 if blocked is None else before), blocked
+            assert await him.days(1) == there + 1
+            await him.evening(1, 2)
+            assert await him.days(2) == (1 if blocked is None else before + 1), blocked
+    with_regulars(check)
+
+
+def test_short_hiccups_after_a_stream_change_nothing():
+    async def check(him, db):
+        await him.evening(1, 2)
+        await him.evening(1)
+        was = await db.streak_day()
+        for _ in range(12):
+            for him.live, minutes in ((None, 8), (False, 2)):
+                await him.check(minutes / 60, every=60)
+        assert (await db.streak_day())["missed"] == was["missed"] and (await him.days(1), await him.days(2)) == (2, 0)
+    with_regulars(check)
+
+
+def test_chat_after_a_long_outage_is_never_put_on_the_old_day():
+    async def check(him, db):
+        for _ in range(2):
+            await him.evening(1, 2)
+        him.now += 24 * HOUR - (him.now - NINE_PM) % (24 * HOUR)
+        him.live, him.began = True, him.now
+        await him.check(1, every=60)  # the bot dies in the middle of this one
+        await him.cog.take_comment("1", "user1", "hi")
+        him.now += 23 * HOUR
+        him.began = him.now - 300
+        him.start_bot()
+        await him.cog.watch.coro(him.cog)  # before the first look at TikTok
+        assert not him.cog.client
+        await him.check(.05, every=60)
+        assert him.cog.client
+        for who in "12":
+            await him.cog.take_comment(who, f"user{who}", "hi")
+        assert (await him.days(1), await him.days(2)) == (4, 3)
+    with_regulars(check)
+
+
+def test_streak_post_that_fails_never_skips_the_gift():
+    async def check(him, db):
+        for _ in range(2):
+            await him.evening(1)
+        him.now += 22 * HOUR
+        him.live, him.began = True, him.now
+        await him.check(.05, every=60)
+        send, tried = him.send, []
+
+        async def dropping(text, **extra):
+            tried.append(text)
+            if "in a row" in text:
+                raise aiohttp.ServerDisconnectedError
+            return await send(text, **extra)
+        him.channel.send = dropping
+        await him.cog.on_gift(gift(1, 500, msg=next(him.ids)))
+        assert "3 streams in a row" in tried[0] and any("sent" in text for text in tried[1:])
+    with_regulars(check)
+
+
+def test_restore_while_hes_live_keeps_the_streaks(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        try:
+            for n in (1, 2):
+                await db.keep_time(lambda was: {**streaks.on_day(was, n * 86400), "heard": 9999})
+                await db.came(1, n * 86400)
+            copy = (await db.backup()).read_bytes()
+            await db.keep_time(lambda was: {**streaks.on_day(was, 3 * 86400), "heard": 9999})
+
+            def listen(was):
+                return streaks.listen(was, 4 * 86400, 4 * 86400, 4 * 86400 + 600, True)
+            await asyncio.gather(db.restore(copy), *(db.keep_time(listen) for _ in range(3)))
+            assert await db.came(1, 4 * 86400) == (3, 2_500, False)
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+def test_backup_made_during_a_stream_costs_nobody_their_streak(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+
+        async def day(n, *who):
+            state = streaks.on_day(await db.streak_day(), n) if (await db.streak_day())["day"] != n else await db.streak_day()
+            await db.set("streakday", {**state, "heard": 9999})
+            return [(await db.came(i, n))[0] for i in who]
+        try:
+            for n in range(1, 5):
+                await day(n, 1, 2, 3)
+            assert await day(5, 1) == [5]
+            copy = (await db.backup()).read_bytes()  # 2 and 3 come later that day
+            assert await day(5, 2, 3) == [5, 5]
+            await db.restore(copy)
+            assert await day(6, 1, 2) == [6, 5]
+            assert await day(7, 1, 2, 3) == [7, 6, 1]  # 3 did miss one that counts
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+def test_streak_command_says_what_to_do():
+    async def check(him, db):
+        cog, games = him.cogs["Streaks"], NS(reveal=AsyncMock())
+        him.cogs |= {"Games": games, "Economy": NS(chat=AsyncMock(), photos=AsyncMock(return_value=[b"x"]))}
+
+        async def shows(who, asked_by=None):
+            member = NS(id=who, display_name="Some One", name="someone")
+            ctx = NS(author=asked_by and NS(id=asked_by) or member, defer=AsyncMock(), send=AsyncMock())
+            await Streaks.streak.callback(cog, ctx, asked_by and member)
+            ctx.defer.assert_awaited_once_with()
+            _, moving, still, text = games.reveal.call_args.args
+            assert moving.args == still.args and moving.args[:2] == (b"x", "Some One")
+            return *moving.args[2:], text
+        assert await shows(1) == (0, "Chat on his next live to start one", "No streak right now.")
+        assert (await shows(9))[:2] == (0, "Use /link on his next live to start one")
+        await him.evening(1, 2)
+        assert await shows(1) == (1, "2 more streams for 2,500 coins", "🔥 **Spark**, 1 stream so far.")
+        await him.evening(1)
+        assert await shows(1) == (2, "1 more stream for 2,500 coins", "🔥 **Spark**, 2 streams in a row.")
+        him.now += 22 * HOUR
+        him.live, him.began = True, him.now
+        await him.check(.05, every=60)
+        assert await shows(1) == (2, "He's live! Chat there to make it 3", "🔥 **Spark**, 2 streams in a row.")
+        assert await shows(2) == await shows(2, asked_by=1) == (0, "He's live! Chat there to start one", "No streak right now. The longest was 1.")
+        him.cog.client, inside = None, him.cog.client  # TikTok doesn't let the bot in, so chatting there can't count now
+        assert (await shows(1))[:2] == (2, "1 more stream for 2,500 coins")
+        him.cog.client = inside
+        assert (await shows(9))[1] == "Use /link on his live to start one"
+        await him.cog.take_comment("1", "user1", "hi")
+        assert await shows(1) == (3, "2 more streams for 5,000 coins", "🔥 **Campfire**, 3 streams in a row.")
+        await db.run("INSERT INTO perks VALUES (1, 'save', 0, 0, NULL)")
+        assert (await shows(1))[2].endswith("3 streams in a row. 🧊 A streak save is ready.")
+        him.live = False
+        await him.check(2, every=60)
+        await him.evening()  # without them
+        assert "save is ready" in (await shows(1))[2]  # he could still come back on
+        await him.check(1.5)
+        days, line, text = await shows(1)
+        assert (days, line) == (3, "2 more streams for 5,000 coins") and "You missed one" in text
+        await him.evening()  # one save isn't enough for two
+        await him.check(1.5)
+        assert (await shows(1))[0] == 0
+        await db.run("DELETE FROM tiktoks WHERE user_id = 1")
+        assert (await shows(1))[:2] == (0, "Use /link on his next live to start one")
+    with_regulars(check)
+
+
+def test_streak_save_covers_one_missed_stream():
+    async def go():
+        db = await memory_db()
+        n = 0
+
+        async def stream(*who):
+            nonlocal n
+            n += 1
+            await db.set("streakday", {**streaks.on_day(await db.streak_day(), n), "heard": 9999})
+            return [(await db.came(i, n))[::2] for i in who]
+        saves = lambda: db.all("SELECT user_id FROM perks WHERE kind = 'save'")
+        for _ in range(4):
+            await stream(1, 2, 3)
+        for who in (1, 3):
+            await db.run("INSERT INTO perks VALUES (?, 'save', 0, 0, NULL)", who)
+        assert await stream(1) == [(5, False)]  # not used while it isn't needed
+        assert await stream() == []  # 1 misses one, the others two
+        assert await stream(1, 2, 3) == [(6, True), (1, False), (1, False)]
+        assert [row[0] for row in await saves()] == [3]  # it couldn't help, so it's still there
+        await stream()
+        assert await stream(1) == [(1, False)]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_streak_save_is_told_in_the_stream_chat():
+    async def check(him, db):
+        for _ in range(2):
+            await him.evening(1, 2)
+        await db.run("INSERT INTO perks VALUES (1, 'save', 0, 0, NULL)")
+        await him.evening(2)
+        him.channel.send = AsyncMock(wraps=him.channel.send)
+        await him.evening(1)
+        said = [call.args[0] for call in him.channel.send.await_args_list if call.args]
+        assert any("streak save did its job" in text and "3 streams in a row" in text for text in said)
+        assert any("earned 2,500" in text for text in said) and await him.days(1) == 3
+    with_regulars(check)
+
+
+def test_rank_shows_the_flame():
+    async def go():
+        db, guild, shop = await open_shop()
+        try:
+            cog, me = Economy(shop.bot), ShopMember(guild, 1)
+            me.guild_permissions, cog.photo = NS(administrator=False), AsyncMock(return_value=b"x")
+            for days, next_to in ((0, None), (12, "12")):
+                shop.bot.get_cog = {"Streaks": NS(of=AsyncMock(return_value={"days": days}))}.get
+                with patch("cogs.economy.cards.rank", return_value=io.BytesIO(b"x")) as draw:
+                    await Economy.rank.callback(cog, NS(author=me, guild=guild, defer=AsyncMock(), send=AsyncMock()))
+                *_, flame, style = draw.call_args.args
+                assert (flame and flame[1]) == next_to and style == ""
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+def test_streak_pictures():
+    photo = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    least = [f[0] for f in streak_art.FLAMES]
+    assert least == sorted(set(least)) and least[:2] == [0, 1]
+    for days in (0, 1, 5, 12, 20, 1000):
+        still = Image.open(io.BytesIO(streak_art.burning(photo, "W" * 32, days, "10 more streams for 25,000 coins")))
+        data, seconds = streak_art.burn(photo, "W" * 32, days, "10 more streams for 25,000 coins")
+        moving = Image.open(io.BytesIO(data))
+        assert still.size == (1120, 630) and "loop" not in moving.info and len(data) < 1_000_000 and seconds < 5
+        moving.seek(moving.n_frames - 1)
+        apart = ImageChops.difference(moving.convert("RGB"), still.convert("RGB").reduce(2)).crop((20, 60, 280, 310)).reduce(4).convert("L")
+        assert ImageStat.Stat(apart).mean[0] < 12, days  # it ends on the same number and the same little flames
+        with patch.object(streak_art, "scene", wraps=streak_art.scene) as scene:
+            streak_art.burn(photo, "x", days, "")
+        shown, loop = [call.args[0] for call in scene.call_args_list], [call.args[3] for call in scene.call_args_list]
+        assert loop[-1] == 0 and shown[-1] == days and shown == sorted(shown)
+        assert all(n > (days - 1) // 10 * 10 for n in shown[-24:]) or not days  # the little flames light up once
+        tag = streak_art.small(days, 68)
+        card = Image.open(cards.rank(photo, "W" * 32, 12, 300, 1300, 3, 20000, (tag, f"{days:,}")))
+        plain = Image.open(cards.rank(photo, "W" * 32, 12, 300, 1300, 3, 20000))
+        left, _, right, _ = ImageChops.difference(card.convert("RGB"), plain.convert("RGB")).getbbox()
+        assert left >= 280 and right <= 740  # next to the name, and never over his face
+
+
 def test_gifters_command_shows_the_whole_day():
     async def check(him, db):
         await him.stream(1, (7, 10))
         await him.check(1)
         await him.stream(1, (8, 5), (7, 1))
-        ctx = NS(send=AsyncMock())
+        ctx = NS(guild=him.bot.home, send=AsyncMock())
         await him.cog.gifters.callback(him.cog, ctx, "stream")
         assert ctx.send.call_args.kwargs["embed"].description == "**1.** **@user7**: 11 💎\n**2.** **@user8**: 5 💎"
         him.now += 30 * HOUR
@@ -1480,7 +1997,7 @@ def test_duel_shows_who_got_paid():
                 game.prepare()
                 await game.accept.callback(click := press(shop, b))
             assert await db.coins(won + 1) == before + 60 and fight.call_count == 1  # drawn once, while they were deciding
-            assert fight.call_args.args[2:] == fought.call_args.args[2:] == (120, won)
+            assert fight.call_args.args[2:] == fought.call_args.args[2:] == (120, won, game.theme)
             assert list(changes(click)[0]) == ["content", "view"]  # not drawn yet, so first they see that it's on
             assert where == {"later"}  # where others don't have to wait for it
             with patch.object(duel_art, "sign", wraps=duel_art.sign) as sign:
@@ -1497,7 +2014,7 @@ def test_duel_command_prepares_the_fight():
     async def go():
         db, guild, shop = await open_shop()
         games, economy, sent = shop.bot.get_cog("Games"), Economy(shop.bot), []
-        shop.bot.get_cog = {"Economy": economy}.get
+        shop.bot.get_cog = {"Economy": economy, "Bounties": shop.bot.get_cog("Bounties")}.get
         coin, a, b = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes(), ShopMember(guild, 1), ShopMember(guild, 2)
         economy.photo = AsyncMock(side_effect=lambda who: coin if who is a else coin + b" ")
         a.bot = b.bot = False
@@ -1507,8 +2024,12 @@ def test_duel_command_prepares_the_fight():
         async def send(text, file, view):
             sent.extend([(file.filename, view.film is not None), view])  # nobody can accept before there's a fight
             return post
-        await Games.duel.callback(games, NS(author=a, defer=AsyncMock(), send=send), b, 10)
+        with patch("cogs.games.duel_art.challenge", wraps=duel_art.challenge) as challenge:
+            await Games.duel.callback(games, NS(author=a, defer=AsyncMock(), send=send), b, 10)
         first, view = sent
+        assert challenge.call_args.args[-1] == view.theme == games.theme
+        seen = [Duel(games, a, b, 10, view.faces).theme for _ in range(200)]
+        assert set(seen) == set(duel_art.THEMES) and all(x != y for x, y in zip(seen, seen[1:]))  # never the same one twice in a row
         assert first == ("duel.jpg", True) and economy.photo.await_count == 2
         assert view.faces == [coin, coin + b" "] and view.names == ["anna", "x"]
         film = view.film
@@ -1523,29 +2044,33 @@ def test_duel_command_prepares_the_fight():
 def test_duel_is_a_fight():
     coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
     faces, names = [coin, (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()], ["W" * 32, "x"]
-    for winner in (0, 1, 0, 1):  # every fight goes differently
-        data, seconds = duel_art.fight(faces, names, 2_000_000, winner)
-        moving = Image.open(io.BytesIO(data))
-        assert moving.n_frames > 60 and "loop" not in moving.info and len(data) < 3_500_000 and 5 < seconds < 15
-    for still in (duel_art.challenge(faces, names, "10 each"), duel_art.fought(faces, names, 20, 1)):
-        assert Image.open(io.BytesIO(still)).size == (1120, 630) and len(still) < 400_000
+    for theme in duel_art.THEMES:
+        for winner in (0, 1):  # every fight goes differently
+            data, seconds = duel_art.fight(faces, names, 2_000_000, winner, theme)
+            moving = Image.open(io.BytesIO(data))
+            assert moving.n_frames > 60 and "loop" not in moving.info and len(data) < 4_000_000 and 5 < seconds < 15, theme
+        for still in (duel_art.challenge(faces, names, "10 each", theme), duel_art.fought(faces, names, 20, 1, theme)):
+            assert Image.open(io.BytesIO(still)).size == (1120, 630) and len(still) < 400_000
 
 
 def test_fighters_look_right():
     """White stays white in every pose, nobody is pushed out of the picture, and no letter is cut off at its edge."""
-    for pose in duel_art.POSES:
-        for side in (0, 1):
-            with Image.open(duel_art.ART / "duel" / f"{pose}.png") as im:
-                art = im.convert("RGBA").reduce(2)
-            if side:
-                art = art.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            white = ImageChops.darker(art.convert("RGB").convert("HSV").getchannel("V").point(lambda n: 255 * (n > 235)), art.getchannel("A"))
-            white = ImageChops.darker(white, art.convert("RGB").convert("HSV").getchannel("S").point(lambda n: 255 * (n < 15))).point(lambda n: 255 * (n > 250))
-            assert min(ImageStat.Stat(duel_art.small_body(pose, side).convert("RGB"), white).mean) > 215, (pose, side)
+    for theme, pose, side in itertools.product(duel_art.THEMES, duel_art.THEMES["ring"].poses, (0, 1)):
+        with Image.open(duel_art.ART / "duel" / theme / f"{pose}.png") as im:
+            art = im.convert("RGBA").reduce(2)
+        if side:
+            art = art.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+        white = ImageChops.darker(art.convert("RGB").convert("HSV").getchannel("V").point(lambda n: 255 * (n > 235)), art.getchannel("A"))
+        white = ImageChops.darker(white, art.convert("RGB").convert("HSV").getchannel("S").point(lambda n: 255 * (n < 15))).point(lambda n: 255 * (n > 250))
+        if ImageStat.Stat(white).sum[0] > 255 * 60:  # more than a thin line of it
+            assert min(ImageStat.Stat(duel_art.small_body(theme, pose, side).convert("RGB"), white).mean) > 200, (theme, pose, side)
 
-    out, show = [], duel_art.Fight.show
+    out, show, put, tops = [], duel_art.Fight.show, duel_art.put, []
 
     def watch(self, poses=("stance", "stance"), hop=(0, 0), turn=(0, 0), **how):
+        lives = getattr(self, "lives", list(self.life))
+        assert all(now == was or pose in ("hit", "out") for now, was, pose in zip(self.life, lives, poses))  # not before a shot is there
+        self.lives = list(self.life)
         for i, pose in enumerate(poses):
             if pose == "hit":
                 art, x, _ = self.look(i, pose, round(turn[i]))
@@ -1555,9 +2080,13 @@ def test_fighters_look_right():
         show(self, poses, hop, turn, **how)
     coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
     with patch.object(duel_art.Fight, "show", watch), patch("random.shuffle"):  # three hits in a row for each
-        for winner in (0, 1):
-            duel_art.fight([coin] * 2, ["a", "b"], 5, winner)
-    assert max(out) < 3
+        for winner, theme in itertools.product((0, 1), duel_art.THEMES):
+            duel_art.fight([coin] * 2, ["a", "b"], 5, winner, theme)
+            assert max(out) < 3, theme
+    with patch.object(duel_art, "put", lambda page, art, x, y: (tops.append(y - art.height / 2), put(page, art, x, y))):
+        for winner, theme in itertools.product((0, 1), duel_art.THEMES):
+            duel_art.fought([coin] * 2, ["a", "b"], 5, winner, theme)
+    assert min(tops) >= 0 and len(tops) == 24  # a sword held up is all there
     jake = game_art.sign("jake", 58, 350, (255, 255, 255), 7, 1, "lm").getchannel("A")
     assert jake.crop((0, 0, 1, jake.height)).getextrema() == (0, 0)
 
@@ -1566,7 +2095,7 @@ def test_8ball():
     async def go():
         db, guild, shop = await open_shop()
         sent = NS(edit=AsyncMock())
-        ctx = NS(defer=AsyncMock(), send=AsyncMock(return_value=sent))
+        ctx = NS(guild=guild, defer=AsyncMock(), send=AsyncMock(return_value=sent))
         with pytest.raises(commands.BadArgument):
             await Fun.eightball.callback(Fun(shop.bot), ctx, question="is he a slur")
         with pytest.raises(commands.BadArgument):  # only a bad word once it's cut
@@ -1951,6 +2480,10 @@ def test_accented_names_fall_back_to_the_username():
     assert cards.printable("José", "jose") == "jose" and cards.printable("Christian", "x") == "Christian"
 
 
+def test_every_role_icon_is_there():
+    assert not [r.icon for r in ROLES if r.icon and not (config.ROOT / "assets" / "roles" / r.icon).exists()]
+
+
 def test_role_icons_fit_discord():
     for file in (config.ROOT / "assets" / "roles").glob("*.png"):
         with cards.Image.open(file) as icon:
@@ -2049,6 +2582,32 @@ def test_backup_comes_back_without_undoing_the_present(tmp_path):
         assert (await db.one("SELECT ended FROM giveaways"))["ended"] == 1  # or it would be drawn again
         assert (await db.one("SELECT until FROM tempbans WHERE user_id = 3"))["until"] == 99
         assert sorted(p.name for p in tmp_path.iterdir()) == ["backups", "qwotuh.db"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_restore_never_loses_or_doubles_a_paid_rain_or_a_streak_save(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        await db.earn(1, coins=25_000)
+        await db.run("INSERT INTO perks VALUES (1, 'save', 0, 0, NULL)")
+        await db.run("INSERT INTO perks VALUES (1, 'hype', 0, 0, 5)")
+        before = (await db.backup()).read_bytes()
+        rain = {"kind": "rain", "ends": 1, "coins": 20_000, "people": [], "by": 1}
+        assert await db.put_drop(rain) and await db.coins(1) == 5_000
+        await db.run("DELETE FROM perks")  # used, or over
+        during = (await db.backup()).read_bytes()
+        for file, save in ((before, 1), (during, 0)):
+            await db.restore(file)  # while it's out
+            assert await db.coins(1) == 25_000 and not await db.get("drop")
+            kinds = [p["kind"] for p in await db.all("SELECT kind FROM perks")]
+            assert kinds == ["save"] * save  # the streak is from then too. What ran out since stays over
+            assert await db.put_drop(rain)
+        free = {**rain, "by": None}
+        await db.set("drop", free)
+        await db.restore(before)
+        assert await db.get("drop") == free and await db.coins(1) == 25_000  # its button is still in the chat
         await db.close()
     asyncio.run(go())
 
@@ -2536,10 +3095,23 @@ def test_every_cog_loads(tmp_path, monkeypatch):
             assert len(bot.cogs) == len(qwotuhbot.COGS)
             commands = bot.tree.get_commands(guild=discord.Object(1))
             assert len(commands) == len({c.name for c in commands}) > 30
-            for command in commands:
-                command.to_dict(bot.tree)  # raises if Discord would reject the shape
-            assert "drop:grab" in {b.custom_id for v in bot.persistent_views for b in v.children}
-            assert bot.get_cog("Drops").tidy.is_running()
+            todo = [command.to_dict(bot.tree) for command in commands]
+            assert len(todo) <= 100
+            while todo:  # Discord turns down all of them if one is too long, and then the bot can't start
+                part = todo.pop()
+                assert 1 <= len(part["name"]) <= 32 and len(part.get("description") or "x") <= 100, part["name"]
+                assert len(part.get("options") or ()) <= 25 and len(part.get("choices") or ()) <= 25, part["name"]
+                assert all(1 <= len(c["name"]) <= 100 for c in part.get("choices") or ()), part["name"]
+                todo += part.get("options") or ()
+            for failed in (discord.HTTPException(NS(status=503, reason="down"), "down"), discord.HTTPException(NS(status=400, reason="bad"), "too long")):
+                bot.tree.sync.side_effect = failed
+                await bot.sync()  # the commands from before still work
+            bot.tree.sync.side_effect = forbidden()
+            with pytest.raises(SystemExit):
+                await bot.sync()
+            assert {"drop:grab", "lottery:1"} <= {b.custom_id for v in bot.persistent_views for b in v.children}
+            assert bot.get_cog("Drops").tidy.is_running() and bot.get_cog("Lottery").check.is_running()
+            assert bot.get_cog("Bounties").give_back.is_running() and bot.get_cog("Streaks")
     asyncio.run(go())
 
 
@@ -2711,7 +3283,7 @@ def test_leaderboard_presses_take_turns_and_are_all_answered(monkeypatch):
         monkeypatch.setattr(answer, "PATIENCE", .01)
         db, guild, shop = await open_shop()
         economy, me, seen = Economy(shop.bot), ShopMember(guild, 1), []
-        shop.bot.get_cog = {"Economy": economy}.get
+        shop.bot.get_cog = {"Economy": economy, "Bounties": shop.bot.get_cog("Bounties")}.get
 
         async def board(who, by):
             await asyncio.sleep(.1 if by == "coins" else 0)
@@ -2820,9 +3392,10 @@ def test_errors_are_told_once_whichever_way_is_open(caplog):
             await qwotuhbot.QwotuhBot.on_slash_error(None, click, commands.HybridCommandError(commands.BadArgument("no")))
             assert click.followup.send.await_count == (done or refused) and told(click)[-1] == "no Try `/help`."
             assert (click.followup.send if done or refused else click.response.send_message).call_args.kwargs == {"ephemeral": True}
-        assert not caplog.records
+        logged = lambda: [r for r in caplog.records if r.name != "asyncio"]  # that can still be about the test before
+        assert not logged()
         await qwotuhbot.QwotuhBot.on_slash_error(None, press(NS(bot=None), None), ValueError("a real bug"))
-        assert len(caplog.records) == 1
+        assert len(logged()) == 1
     asyncio.run(go())
 
 
@@ -2844,7 +3417,7 @@ def test_unchanging_pictures_are_drawn_ahead():
         assert ball_art.shake.cache_info().maxsize == len(ANSWERS) and pp_art.measure.cache_info().maxsize == pp_art.MOST
         assert len(KINDS) == game_art.fall.cache_info().maxsize
         kept = [game_art.flip, game_art.unbox, game_art.reels, heist_art.wires, heist_art.spots]
-        assert all(hasattr(picture, "cache_info") for picture in kept)
+        assert all(hasattr(picture, "cache_info") for picture in [*kept, cards.looks])
     asyncio.run(go())
 
 
@@ -2859,7 +3432,7 @@ def test_what_is_drawn_ahead_is_what_gets_used():
 
         db, guild, drops, posted = await drop_bot()
         games, shop, member = drops.bot.get_cog("Games"), Shop(drops.bot), ShopMember(guild, 1)
-        cogs = {"Games": games, "Drops": drops, "Shop": shop, "Fun": Fun(drops.bot), "Heists": heists.Heists(drops.bot), "Moderation": NS(blocked=lambda _: False)}
+        cogs = {"Games": games, "Drops": drops, "Shop": shop, "Shows": Shows(drops.bot), "Fun": Fun(drops.bot), "Heists": heists.Heists(drops.bot), "Moderation": NS(blocked=lambda _: False)}
         drops.bot.get_cog = cogs.get
         kept = [game_art.flip, game_art.unbox, game_art.reels, game_art.fall, ball_art.shake, heist_art.wires, heist_art.spots, pp_art.measure]
         drawing.kept.clear()
@@ -2878,7 +3451,7 @@ def test_what_is_drawn_ahead_is_what_gets_used():
             await games.open_box(member, AsyncMock())
             for one in ANSWERS:
                 with patch("random.choice", return_value=one):
-                    await Fun.eightball.callback(cogs["Fun"], NS(defer=AsyncMock(), send=AsyncMock()), question="x")
+                    await Fun.eightball.callback(cogs["Fun"], NS(guild=None, defer=AsyncMock(), send=AsyncMock()), question="x")
             cogs["Economy"] = NS(photos=AsyncMock(return_value=[b""]))
             for n in range(1, pp_art.MOST + 1):
                 with patch("random.randint", return_value=n), patch("cogs.fun.pp_art.measured", return_value=b""):
@@ -2987,8 +3560,9 @@ class ShopMember:
 async def open_shop():
     db, guild = await memory_db(), ShopGuild()
     cogs = {name: NS(blocked=lambda text: "slur" in text, write=AsyncMock()) for name in ("Moderation", "Logs")}
+    cogs |= {"Economy": NS(), "Gifts": NS(tell=AsyncMock())}
     bot = NS(db=db, home=guild, get_cog=cogs.get, get_user=guild.get_member, on_slash_error=AsyncMock())
-    cogs["Shop"], cogs["Games"] = Shop(bot), Games(bot)
+    cogs["Shop"], cogs["Games"], cogs["Bounties"], cogs["Shows"] = Shop(bot), Games(bot), Bounties(bot), Shows(bot)
     return db, guild, cogs["Shop"]
 
 
@@ -2998,9 +3572,10 @@ def press(shop, member, private=False, opened_by=None):
     response = NS(is_done=lambda: bool(answered), **{
         name: AsyncMock(side_effect=lambda *_, **__: answered.append(1)) for name in ("defer", "send_modal", "edit_message", "send_message")})
     return NS(
-        user=member, client=shop.bot, permissions=NS(moderate_members=True),
+        user=member, client=shop.bot, channel=NS(send=AsyncMock()), permissions=NS(moderate_members=True),
         message=NS(flags=NS(ephemeral=private), interaction_metadata=opened_by and NS(user=opened_by)),
         response=response, followup=NS(send=AsyncMock()), edit_original_response=AsyncMock(), delete_original_response=AsyncMock(),
+        is_expired=lambda: False,
     )
 
 
@@ -3023,12 +3598,12 @@ def test_shop_pages_are_complete():
         db, guild, shop = await open_shop()
         member, seen = ShopMember(guild, 1), []
         labels = lambda view: [b.item.label for b in view.children]
-        assert labels((await shop.panel())["view"]) == ["For you", "Prestige"]  # nothing he hasn't agreed to
-        assert labels((await shop.counter(member, "you"))["view"])[:3] == ["For you", "Prestige", "Name color"]
+        assert labels((await shop.panel())["view"]) == ["For you", "Fun", "Prestige"]  # nothing he hasn't agreed to
+        assert labels((await shop.counter(member, "you"))["view"])[:4] == ["For you", "Fun", "Prestige", "Name color"]
         with pytest.raises(commands.BadArgument):
             await shop.sell(press(shop, member), "dare", AsyncMock())
         await Shop.shopitem.callback(shop, NS(send=AsyncMock()), "shoutout")
-        assert labels((await shop.panel())["view"]) == ["For you", "On stream", "Prestige"]
+        assert labels((await shop.panel())["view"]) == ["For you", "Fun", "Live", "Prestige"]
         await db.set("shop_off", [])
         draw = ImageDraw.Draw(Image.new("RGB", (9, 9)))
         for tab in TABS:
@@ -3037,20 +3612,23 @@ def test_shop_pages_are_complete():
             page = await shop.counter(member, tab)
             rows = [len(row["components"]) for row in page["view"].to_components()]
             assert max(rows) <= 5 and len(rows) <= 5
+            for row in page["view"].to_components():  # next to each other on a phone
+                names = [b["label"] for b in row["components"]]
+                assert len("".join(names)) <= 34 - 10 * max(0, len(names) - 3), names
             seen += [button.item.custom_id for button in page["view"].children]
         assert all(ShopButton.__discord_ui_compiled_template__.fullmatch(i) for i in seen)
         assert {i.split(":")[2] for i in seen if ":buy:" in i} == {*ITEMS, "prestige"}
         for key, item in ITEMS.items():  # nothing gets cut off with "…" on its card
             for words, size in ((item.name, shop_art.NAME), (item.note, shop_art.NOTE)):
                 assert cards.fit(draw, words, size, 335)[1].size == size, words  # full size, so it can be read on a phone
-            assert key in ("boost", "party", "box") or len(shop.form(key).to_dict()["title"]) <= 45
+            assert shop.form(key) is None or len(shop.form(key).to_dict()["title"]) <= 45
         worth = sum((ITEMS["boost"].price if prize == BOOST else prize) * n for prize, n in BOX.items()) / sum(BOX.values())
         assert sum(BOX.values()) == 1000 and 0.8 < worth / BOX_PRICE < 0.95
-        first = shop.drawn["you"][1]
+        first = shop.drawn["fun"][1]
         await Shop.shopitem.callback(shop, NS(send=AsyncMock()), "party")
-        await shop.picture("you")
-        assert shop.drawn["you"][1] != first
-        assert [b.item.label for b in (await shop.counter(member, "you"))["view"].children if b.item.disabled] == ["Coin party"]
+        await shop.picture("fun")
+        assert shop.drawn["fun"][1] != first and all(len(keys) == 6 for keys in SHELF.values())
+        assert [b.item.label for b in (await shop.counter(member, "fun"))["view"].children if b.item.disabled] == ["Coin party"]
         with pytest.raises(commands.BadArgument):
             await shop.sell(press(shop, member), "party", AsyncMock())
         await db.close()
@@ -3391,6 +3969,301 @@ def test_double_xp_and_coin_party():
     asyncio.run(go())
 
 
+def test_card_styles_can_be_tried_on_first():
+    async def go():
+        db, guild, shop = await open_shop()
+        me, price = ShopMember(guild, 1), ITEMS["style"].price
+        economy = shop.bot.get_cog("Economy")
+        economy.card = AsyncMock(side_effect=lambda member, style: discord.File(io.BytesIO(b"x"), f"{style}.png"))
+
+        async def open_looks():
+            click = press(shop, me, opened_by=me)
+            await ShopButton("buy", "style").callback(click)
+            return click, click.followup.send.call_args.kwargs["view"]
+
+        async def choose(looks, style):
+            looks.pick._values = [style]
+            with patch.object(type(looks.pick), "values", [style]):
+                await looks.pick.callback(click := press(shop, me, private=True))
+            return changes(click)[0]
+
+        async def take(looks, button=None):
+            yes = press(shop, me, private=True)
+            yes.data = {"custom_id": button or looks.take.custom_id}
+            await looks.take.callback(yes)
+            return yes
+        click, looks = await open_looks()  # without a single coin
+        assert click.followup.send.call_args.kwargs["ephemeral"] and looks.take not in looks.children
+        shown = await choose(looks, "gold")
+        assert shown["attachments"][0].filename == "gold.png" and looks.take.label == f"Buy it for {price:,}" and looks.take in looks.children
+        with pytest.raises(commands.BadArgument, match="costs"):
+            await take(looks)
+        assert not await db.styles(1)
+        await db.earn(1, gifted=price * 2)
+        for style, left, now in (("gold", price, {"gold": True}), ("fire", 0, {"gold": False, "fire": True}), ("gold", 0, {"gold": True, "fire": False}),
+                                 ("off", 0, {"gold": False, "fire": False})):
+            click, looks = await open_looks()
+            await choose(looks, "neon")  # changed their mind
+            await choose(looks, style)
+            assert [o.value for o in looks.pick.options if o.default] == [style]
+            yes = await take(looks)
+            await take(looks)  # double click
+            assert await db.coins(1) == left and await db.styles(1) == now
+            yes.delete_original_response.assert_awaited_once()
+        await db.earn(1, gifted=price)
+        click, looks = await open_looks()
+        await choose(looks, "gold")  # theirs, so it's free
+        old, drawing_it, drawn = looks.take.custom_id, asyncio.Event(), asyncio.Event()
+
+        async def slow(member, style):
+            drawing_it.set()
+            await drawn.wait()
+            return discord.File(io.BytesIO(b"x"), "neon.png")
+        with patch.object(economy, "card", slow):
+            picking = asyncio.create_task(choose(looks, "neon"))
+            await drawing_it.wait()
+            assert looks.take.label == "Use it" and looks.take.custom_id == old
+            await take(looks)  # gold is what they see
+            drawn.set()
+            with pytest.raises(IndexError):  # the menu is gone, so nothing more is sent
+                await picking
+        assert await db.coins(1) == price and "neon" not in await db.styles(1) and (await db.styles(1))["gold"]
+        click, looks = await open_looks()
+        await choose(looks, "fire")
+        old = looks.take.custom_id
+        await choose(looks, "neon")
+        await take(looks, old)  # pressed while the new card was on its way to them
+        assert await db.coins(1) == price and (await db.styles(1))["fire"]
+        await shop.buy_style(me, "")
+        with pytest.raises(commands.BadArgument, match="already"):
+            await shop.buy_style(me, "")
+        click, looks = await open_looks()
+        click.is_expired = lambda: True  # then the shop can't be changed anymore, so nothing gets sold
+        late = press(shop, me, private=True)
+        assert not await looks.interaction_check(late) and "too long" in told(late)[0]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_rank_uses_the_card_they_picked():
+    photo = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    seen = {Image.open(cards.rank(photo, "W" * 32, 12, 300, 1300, 3, 20000, None, style)).convert("RGB").tobytes() for style in ("", *cards.STYLES)}
+    assert len(seen) == len(cards.STYLES) + 1 and cards.base.cache_info().maxsize == 2  # over a megabyte each
+    assert Image.open(io.BytesIO(cards.looks())).width == 1200
+    for style in cards.STYLES:
+        assert Image.open(config.ROOT / "assets" / "cards" / f"{style}.jpg").size == (cards.W, cards.H)
+
+    async def go():
+        db, guild, shop = await open_shop()
+        cog, me = Economy(shop.bot), ShopMember(guild, 1)
+        me.guild_permissions, cog.photo = NS(administrator=False), AsyncMock(return_value=b"x")
+        shop.bot.get_cog = {"Streaks": NS(of=AsyncMock(return_value={"days": 0}))}.get
+        await db.wear(1, "fire")
+        await db.wear(1, "ocean")
+        with patch("cogs.economy.cards.rank", return_value=io.BytesIO(b"x")) as draw:
+            await Economy.rank.callback(cog, NS(author=me, guild=guild, defer=AsyncMock(), send=AsyncMock()))
+        assert draw.call_args.args[-1] == "ocean"
+        await db.close()
+    asyncio.run(go())
+
+
+async def open_shows():
+    """The shop with everything its shows need, and what was posted in general."""
+    db, guild, drops, posted = await drop_bot()
+    guild.general.mention, sent = "#general", []
+
+    async def send(content, **what):
+        sent.append(NS(content=content, pings=what.get("allowed_mentions"), changes=[]))
+        return NS(edit=AsyncMock(side_effect=lambda **now: sent[-1].changes.append(now)))
+    moderation = NS(blocked=lambda text: "slur" in text)
+    get = drops.bot.get_cog
+    drops.bot.get_cog = lambda name: moderation if name == "Moderation" else get(name)
+    return db, guild, drops, posted, sent, AsyncMock(side_effect=send)
+
+
+def test_pie_lands_in_general_and_leaves_people_alone():
+    async def go():
+        db, guild, drops, _, sent, guild_send = await open_shows()
+        shop, price = drops.bot.get_cog("Shop"), ITEMS["pie"].price
+        me, target, him, bot = ShopMember(guild, 1), ShopMember(guild, 2), ShopMember(guild, config.STREAMER_ID), ShopMember(guild, 4)
+        target.mention, bot.bot = "<@2>", True
+        guild.general.send = guild_send
+        await db.earn(1, gifted=price * 10)
+
+        async def throw(at, luck=.5):
+            click = press(shop, me, opened_by=me)
+            await ShopButton("buy", "pie").callback(click)
+            form = click.response.send_modal.call_args.args[0]
+            form.children[0].component._values = [at]
+            with quick(), patch("cogs.shows.random.random", return_value=luck):
+                await form.on_submit(now := press(shop, me, opened_by=me))
+            return told(now)
+        assert "#general" in (await throw(target))[0]
+        assert await db.coins(1) == price * 9 and [u.id for u in sent[0].pings.users] == [2]
+        assert [c["attachments"][0].filename for c in sent[0].changes] == ["game.gif", "result.jpg"] and "right in the face" in sent[0].changes[-1]["content"]
+        for wrong in (target, me, bot, NS(id=99)):  # not twice in an hour
+            with pytest.raises(commands.BadArgument):
+                await throw(wrong)
+        await db.run("DELETE FROM perks WHERE kind = 'pied'")
+        await throw(him, luck=.01)
+        assert not sent[1].pings.users and "It slipped" in sent[1].changes[-1]["content"] and await db.coins(1) == price * 8
+        assert {p["user_id"] for p in await db.all("SELECT * FROM perks WHERE kind = 'pied'")} == {1, config.STREAMER_ID}  # the cream was on whoever threw it
+        await db.run("DELETE FROM perks WHERE kind = 'pied'")
+        await db.set("lockdown", {})
+        with pytest.raises(commands.BadArgument, match="locked"):
+            await throw(target)
+        await db.run("DELETE FROM settings WHERE key = 'lockdown'")
+        guild.general.send = AsyncMock(side_effect=forbidden())
+        with pytest.raises(discord.Forbidden):
+            await throw(target)
+        assert (await db.user(1))["gifted"] == price * 8  # paid back, and they can try again
+        guild.general.send = guild_send
+        await throw(target)
+        left = dict(await db.user(1))
+        await db.earn(1, coins=500, gifted=500 - left["gifted"])  # both kinds
+        for broken in (discord.HTTPException(NS(status=503, reason="down"), "down"), MemoryError()):
+            await db.run("DELETE FROM perks WHERE kind = 'pied'")
+            with quick(), patch("cogs.games.drawing.draw", AsyncMock(side_effect=broken)):
+                _, after = await drops.bot.get_cog("Shows").pie(me, 1000, target)
+                assert (await db.user(1))["total"] == 0
+                await after()
+            now = await db.user(1)
+            assert (now["coins"], now["gifted"]) == (500, 500) and "got the coins back" in sent[-1].changes[-1]["content"]
+            assert not await db.all("SELECT * FROM perks WHERE kind = 'pied'")  # there was no pie, so nobody has to wait
+        assert shop.form("pie").children[0].component.required  # or it can be sent empty
+        await db.close()
+    asyncio.run(go())
+
+
+def test_fireworks_only_say_what_is_okay():
+    async def go():
+        db, guild, drops, _, sent, guild_send = await open_shows()
+        shop, shows, me = drops.bot.get_cog("Shop"), drops.bot.get_cog("Shows"), ShopMember(guild, 1)
+        guild.general.send = guild_send
+        await db.earn(1, coins=ITEMS["fireworks"].price * 2)
+        for wrong in ("a slur", "hi 🔥", "Ｆｒｅｅ"):
+            with pytest.raises(commands.BadArgument):
+                await shows.fireworks(me, 1, wrong)
+        for words, drawn in ((" I’m   “HIM” ", ("I'm \"HIM\"", "from x")), ("", ("x", "lights up the sky"))):  # as an iPhone types it
+            click = press(shop, me, opened_by=me)
+            await ShopButton("buy", "fireworks").callback(click)
+            form = click.response.send_modal.call_args.args[0]
+            assert form.children[0].component.max_length == WORDS
+            form.children[0].component._value = words
+            with quick(), patch("cogs.shows.show_art.fireworks", return_value=(b"x", 0)) as art, patch("cogs.shows.show_art.lit", return_value=b"x"):
+                await form.on_submit(press(shop, me, opened_by=me))
+            assert art.call_args.args[1:] == drawn
+        assert await db.coins(1) == 0 and len(sent) == 2 and "lit up the sky" in sent[1].changes[-1]["content"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_coin_rain_is_paid_once_and_never_lost():
+    async def go():
+        db, guild, drops, posted, _, _ = await open_shows()
+        shop, price = drops.bot.get_cog("Shop"), ITEMS["rain"].price
+        me, friends = ShopMember(guild, 1), [ShopMember(guild, 2), ShopMember(guild, 3)]
+        everyone = lambda: db.one("SELECT SUM(coins) c, SUM(gifted) g FROM users")
+
+        async def buy():
+            click, yes = press(shop, me, opened_by=me), press(shop, me, private=True)
+            await ShopButton("buy", "rain").callback(click)
+            if click.followup.send.await_count:
+                await click.followup.send.call_args.kwargs["view"].yes.callback(yes)
+        await db.earn(1, coins=price - 1, gifted=price)
+        await buy()
+        assert "Gift coins" in str(shop.bot.on_slash_error.call_args.args[1]) and not posted  # those can't be given away
+        await db.earn(1, coins=price * 3 + 1)
+        await buy()
+        assert (await db.user(1))["coins"] == price * 3 and f"<@1> made it rain {price:,}" in posted[0].text and posted[0].button == "I'm in"
+        with pytest.raises(commands.BadArgument, match="already"):
+            await buy()
+        async with drops.lock:  # the one before is still opening, and nobody else in the shop should wait for that
+            with pytest.raises(commands.BadArgument, match="already"):
+                await asyncio.wait_for(buy(), 1)
+        with quick(), patch("cogs.drops.asyncio.sleep", AsyncMock()):
+            mine = on_drop(drops, me, posted[0])
+            await Grab().grab.callback(mine)
+            assert "for the others" in told(mine)[0] and not (await db.get("drop"))["people"]
+            with patch.object(drops, "wait", AsyncMock()):
+                for friend in friends:
+                    await Grab().grab.callback(on_drop(drops, friend, posted[0]))
+            await db.set("drop", {**await db.get("drop"), "ends": 1})
+            await drops.clear()
+        assert [(await db.user(n))["coins"] for n in (1, 2, 3)] == [price * 3, price // 2, price // 2]
+        await buy()  # nobody comes
+        await db.set("drop", {**await db.get("drop"), "ends": 1})
+        await drops.clear()
+        await drops.clear()
+        assert (await db.user(1))["coins"] == price * 3 and "Nobody came" in me.send.call_args.args[0] and not await db.get("drop")
+        await buy()  # a mod deletes it
+        await drops.on_raw_message_delete(NS(message_id=posted[-1].id))
+        assert tuple(await everyone()) == (price * 4, price) and not await db.get("drop")
+        guild.general.send = AsyncMock(side_effect=forbidden())
+        with pytest.raises(discord.Forbidden):
+            await buy()
+        assert tuple(await everyone()) == (price * 4, price)
+        await db.close()
+    asyncio.run(go())
+
+
+def test_hype_bot_reacts_but_not_to_everything():
+    async def go():
+        db, guild, shop = await open_shop()
+        shop.bot.is_home = lambda g: g is guild
+        shows, me, other = shop.bot.get_cog("Shows"), ShopMember(guild, 1), ShopMember(guild, 2)
+        await db.earn(1, coins=ITEMS["hype"].price * 2)
+        for _ in range(2):  # the second one adds on
+            await shop.buy_hype(me)
+        assert 47 * 3600 < (await shop.perk(1, "hype"))["until"] - time.time() < 49 * 3600 and await db.coins(1) == 0
+
+        async def says(who, channel=None, ago=0, **fails):
+            message = NS(author=who, guild=guild, channel=channel or guild.general, add_reaction=AsyncMock(**fails))
+            with patch("cogs.shows.time.monotonic", return_value=1000 + ago):
+                await shows.on_message(message)
+            return message.add_reaction.await_count
+        assert [await says(me), await says(me, ago=5), await says(other), await says(me, ago=11)] == [1, 0, 0, 1]
+        assert await says(me, channel=MagicMock(spec=discord.Thread), ago=30) == 0  # tickets
+        assert await says(me, ago=50, side_effect=forbidden()) == 1
+        await db.run("UPDATE perks SET until = 1")
+        assert await says(me, ago=90) == 0 and "⭐" not in HYPE  # a star is a vote for the highlights
+        await shop.expire.coro(shop)
+        assert not await db.all("SELECT * FROM perks")
+        await db.close()
+    asyncio.run(go())
+
+
+def test_streak_save_is_one_at_a_time():
+    async def go():
+        db, guild, shop = await open_shop()
+        member, price = ShopMember(guild, 1), ITEMS["save"].price
+        await db.earn(1, coins=price * 2)
+        with pytest.raises(commands.BadArgument, match="/link"):
+            await shop.buy_save(member)
+        await db.run("INSERT INTO tiktoks VALUES ('a', 1, 'a')")
+        await shop.buy_save(member)
+        with pytest.raises(commands.BadArgument, match="already"):
+            await shop.buy_save(member)
+        await shop.expire.coro(shop)
+        assert await db.coins(1) == price and await shop.perk(1, "save")  # it waits as long as it takes
+        await db.close()
+    asyncio.run(go())
+
+
+def test_show_pictures():
+    photo = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    for draw, still, *what in (
+        (show_art.pie, show_art.pied, [photo] * 2, ["W" * 32, "x"], 1), (show_art.pie, show_art.pied, [photo] * 2, ["x", "W" * 32], 0),
+        (show_art.fireworks, show_art.lit, photo, "W" * WORDS, "from " + "W" * 32), (show_art.fireworks, show_art.lit, photo, "W" * 32, "lights up the sky"),
+    ):
+        data, seconds = draw(*what)
+        moving, last = Image.open(io.BytesIO(data)), Image.open(io.BytesIO(still(*what)))
+        assert last.size == (1120, 630) and moving.n_frames > 30 and "loop" not in moving.info and len(data) < 1_500_000 and seconds < 7
+        moving.seek(moving.n_frames - 1)
+        apart = ImageChops.difference(moving.convert("RGB").reduce(4), last.convert("RGB").reduce(8)).convert("L")
+        assert ImageStat.Stat(apart).mean[0] < 8  # it ends on the result, so swapping them can't be seen
+
+
 def test_bought_roles_come_back_on_rejoin():
     async def go():
         db, guild, shop = await open_shop()
@@ -3425,6 +4298,48 @@ def test_coins_shows_what_they_are_kept_in():
             assert moving.args[2:] == still.args[2:] == (total, line) and text in said and ("gifts" in said) == (total == 1250)
         await db.close()
     asyncio.run(go())
+
+
+def test_daily_spins_the_wheel_once_a_day():
+    async def go():
+        db, guild, shop = await open_shop()
+        cog, games = Economy(shop.bot), shop.bot.get_cog("Games")
+        cog.photo, games.reveal = AsyncMock(return_value=b"x"), AsyncMock()
+        me = ShopMember(guild, 1)
+        ctx = NS(author=me, guild=guild, send=AsyncMock(side_effect=aiohttp.ServerDisconnectedError))  # they still get to see it
+        await db.earn(1, coins=300)
+        await Economy.daily.callback(cog, ctx)
+        assert "Spinning" in ctx.send.await_args.kwargs["content"]  # at once, so nobody reads that the bot is thinking
+        ctx.send.side_effect = None
+        _, moving, still, said = games.reveal.await_args.args
+        assert (moving.func, still.func) == (wheel_art.spin, wheel_art.spun) and moving.args == still.args
+        _, _, amount, off, line = still.args
+        assert await db.coins(1) == 300 + amount and line == f"Balance: {300 + amount:,}" and f"**{amount:,}**" in said
+        assert abs(off) <= wheel_art.NEAR
+        await Economy.daily.callback(cog, ctx)
+        assert games.reveal.await_count == 1 and await db.coins(1) == 300 + amount
+        assert "Already claimed" in ctx.send.await_args.args[0] and ctx.send.await_args.kwargs["ephemeral"]
+        await db.close()
+    asyncio.run(go())
+
+
+def test_wheel_stops_on_what_they_got():
+    photo, disc = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes(), wheel_art.disc(1)
+    assert sorted(wheel_art.PRIZES) == [1000, 2000, 2500, 3000, 3500, 4000, 5000, 6000]
+    for slot, (amount, color) in enumerate(wheel_art.SLICES):
+        for off in (-wheel_art.NEAR, 0, wheel_art.NEAR):
+            at_pointer = disc.rotate(-wheel_art.stop(slot, off)).getpixel((disc.width // 2, 24))[:3]
+            assert max(abs(a - b) for a, b in zip(at_pointer, color)) < 5, amount
+            assert wheel_art.wheel(disc, wheel_art.stop(slot, off), 1)[2][0] is wheel_art.pointer(1)  # no peg pushes it aside
+    for name, amount, off in (("W" * 32, 6000, wheel_art.NEAR), ("x", 1000, -.1)):
+        what = photo, name, amount, off, "Balance: 1,234,567,890"
+        gif, seconds = wheel_art.spin(*what)
+        still, moving = Image.open(io.BytesIO(wheel_art.spun(*what))).convert("RGB"), Image.open(io.BytesIO(gif))
+        assert still.size == (1120, 630) and "loop" not in moving.info and len(gif) < 2_000_000 and 4 < seconds < 7
+        moving.seek(moving.n_frames - 1)
+        for part in ((560, 80, 1090, 590), (20, 410, 490, 620)):  # the wheel and the amount don't jump when the still comes
+            apart = ImageChops.difference(moving.convert("RGB").resize(still.size).crop(part), still.crop(part))
+            assert max(ImageStat.Stat(apart).mean) < 26
 
 
 def test_every_stash_has_its_picture():
@@ -3817,7 +4732,7 @@ async def drop_bot():
     shop.bot.get_channel = {channel.id: channel}.get
     drops, economy = Drops(shop.bot), Economy(shop.bot)
     shop.bot.is_home = lambda g: g is guild
-    shop.bot.get_cog = {"Games": shop.bot.get_cog("Games"), "Economy": economy, "Drops": drops}.get
+    shop.bot.get_cog = {**{name: shop.bot.get_cog(name) for name in ("Games", "Shop", "Shows")}, "Economy": economy, "Drops": drops}.get
     economy.photo = AsyncMock(return_value=(config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes())
     return db, guild, drops, posted
 
@@ -3869,7 +4784,7 @@ def test_drop_nobody_wants_goes_away():
             posted[0].delete.side_effect = discord.NotFound(NS(status=404, reason="gone"), "gone")  # a mod was quicker
             assert await drops.post(guild.general)  # doesn't have to wait for the clean-up
         assert posted[0].delete.await_count == 1 and (await db.get("drop"))["message"] == posted[1].id
-        with patch.object(db, "set", AsyncMock(side_effect=sqlite3.OperationalError("full"))), patch("time.time", return_value=later * 2):
+        with patch.object(db, "put_drop", AsyncMock(side_effect=sqlite3.OperationalError("full"))), patch("time.time", return_value=later * 2):
             with pytest.raises(sqlite3.OperationalError):
                 await drops.post(guild.general)
         assert posted[2].delete.await_count == 1  # a drop that can't be paid doesn't stay up
@@ -4080,7 +4995,7 @@ def test_every_drop_has_its_pictures():
     coin = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes()
     for kind, drop in KINDS.items():
         assert drop.low % 50 == drop.high % 50 == 0
-        won = kind, [coin] * (8 if kind == "group" else 1), "W" * 32, drop.high
+        won = kind, [coin] * (8 if kind in SHARED else 1), "W" * 32, drop.high
         still = Image.open(io.BytesIO(game_art.grabbed(*won)))
         for moving in (game_art.fall(kind, drop.name), game_art.opening(*won)[0]):
             picture = Image.open(io.BytesIO(moving))
@@ -4634,3 +5549,487 @@ def test_going_live_tells_the_shop_once():
             await cog.poll.coro(cog)
         cog.bot.dispatch.assert_called_once_with("went_live")
     asyncio.run(go())
+
+
+# --- the lottery ---
+class Draws:
+    """The lottery in a server where people 1 to 9 are. `posts` is everything #general got to see."""
+
+    def __init__(self, db):
+        self.db, self.posts, self.fail = db, [], None
+        self.general = named("general", id=8, send=self.send)
+        self.members = [NS(id=i, bot=i == 9, mention=f"<@{i}>", display_name=f"n{i}", name=f"n{i}") for i in range(1, 10)]
+        self.general.guild = self.guild = NS(
+            members=self.members, unavailable=False, member_count=9, text_channels=[self.general],
+            get_member=lambda i: next((m for m in self.members if m.id == i), None))
+        self.start_bot()
+
+    def start_bot(self):
+        cogs = {"Economy": NS(photos=AsyncMock(side_effect=lambda who: [b"%d" % m.id for m in who]))}
+        self.bot = NS(db=self.db, home=self.guild, get_cog=cogs.get, on_slash_error=AsyncMock())
+        cogs["Games"], cogs["Lottery"] = Games(self.bot), Lottery(self.bot)
+        self.cog = cogs["Lottery"]
+
+    async def send(self, content=None, **what):
+        if self.fail:
+            raise self.fail
+        seen = [{"content": content, **what, "files": [f.filename for f in what.get("files", [])]}]
+        self.posts.append(seen)
+
+        async def edit(**more):
+            seen.append({**seen[-1], **more, "files": [f.filename for f in more["attachments"]] if "attachments" in more else seen[-1]["files"]})
+        return NS(edit=edit)
+
+    async def buy(self, who, count, post=None):
+        """Returns what only they got to read."""
+        click = press(self, NS(id=who))
+        click.message = post or NS(id=1, attachments=[])
+        await self.cog.buy(answer.Press(click, says=True), count)
+        return told(click)[0]
+
+    async def check(self, at=None):
+        with quick(), patch("cogs.lottery.time.time", return_value=at or time.time()), \
+                patch("cogs.lottery.lottery_art.draw", return_value=(b"x", 0)) as draw, patch("cogs.lottery.lottery_art.drawn", return_value=b"x"):
+            await self.cog.check.coro(self.cog)
+        return draw.call_args and draw.call_args.args
+
+
+def with_lottery(check):
+    async def go():
+        async with fresh_db() as db:
+            for i in range(1, 10):
+                await db.earn(i, coins=20_000)
+            await check(Draws(db), db)
+    asyncio.run(go())
+
+
+def test_lottery_is_drawn_on_sunday_evening():
+    start = dt.datetime(2026, 12, 18, 12, tzinfo=dt.timezone.utc).timestamp()
+    for hours in range(0, 24 * 15):
+        draw = lottery.next_draw(start + hours * 3600)
+        at = dt.datetime.fromtimestamp(draw, dt.timezone(dt.timedelta(hours=-5)))
+        assert (at.strftime("%A"), at.hour, at.minute) == ("Sunday", 20, 0)
+        assert 0 < draw - (start + hours * 3600) <= lottery.WEEK
+
+
+def test_lottery_tickets_cost_earned_coins():
+    async def check(him, db):
+        assert "You have **5 of 20**" in await him.buy(1, 5) and await db.coins(1) == 17_500
+        assert "your chance is 50%" in await him.buy(2, 5)
+        said = await asyncio.gather(*(him.buy(1, 20) for _ in range(3)))  # three quick presses
+        assert sorted(s.startswith("You bought 15 tickets for **7,500**") for s in said) == [False, False, True]
+        assert sum("all 20 tickets already" in s for s in said) == 2 and await db.coins(1) == 10_000
+        await db.earn(77, gifted=1_000_000, coins=600)
+        said = await him.buy(77, 5)
+        assert said.startswith("5 tickets cost 2,500") and "TikTok gifts" in said
+        assert "You bought 1 ticket for" in await him.buy(77, 1) and (await db.user(77))["gifted"] == 1_000_000
+        assert (await him.buy(77, 1)).startswith("1 ticket costs 500")
+        assert await db.tickets({1, 2}) == (26, 25, 2)  # 77 isn't here
+        for who in range(100, 250):
+            him.members.append(NS(id=who, bot=False))
+            await db.run("INSERT INTO tickets VALUES (?, 20)", who)
+        assert "your chance is less than 1%" in await him.buy(3, 1)
+    with_lottery(check)
+
+
+def test_lottery_pays_the_whole_pot_to_one_ticket():
+    async def check(him, db):
+        await him.check()
+        assert not him.posts  # nothing to say before the first draw
+        due = (await db.get("lottery"))["draw"]
+        for who, count in ((1, 5), (2, 20), (3, 1), (9, 1), (50, 20)):  # 9 is a bot and 50 isn't in the server anymore
+            await db.earn(who, coins=20_000)
+            await him.buy(who, count)
+        before = {i: await db.coins(i) for i in (1, 2, 3, 9, 50)}
+        with patch("random.SystemRandom") as chance:
+            chance.return_value.choices = lambda rows, weights: [rows[weights.index(20)]]
+            avatar, faces, name, coins, line = await him.check(due)
+        assert (avatar, sorted(faces), name, coins, line) == (b"2", [b"1", b"3"], "n2", 10_000 + 47 * 500, "with 20 of 47 tickets")
+        assert {i: await db.coins(i) - before[i] for i in before} == {1: 0, 2: 33_500, 3: 0, 9: 0, 50: 0}
+        assert await db.tickets(range(99)) == (0, 0, 0) and (await db.get("lottery"))["draw"] == due + lottery.WEEK
+        (moving, still, buttons), [cheer] = him.posts
+        assert moving["files"] == ["game.gif"] and "<@2>" not in moving["content"]
+        assert still["files"] == ["result.jpg"] and "<@2> won the lottery" in still["content"] and "**33,500**" in still["content"]
+        assert isinstance(buttons["view"], lottery.Buy) and "<@2>" in cheer["content"]
+        await him.check(due + 60), await him.check(due + 120)
+        assert len(him.posts) == 2 and await db.coins(2) == before[2] + 33_500
+        assert "Last winner: **n2**" in (await him.cog.pot())["content"]
+    with_lottery(check)
+
+
+def test_lottery_waits_for_enough_people():
+    async def check(him, db):
+        due = (await him.cog.state())["draw"]
+        await him.check(due)
+        assert not him.posts  # nobody bought any, so nobody has to hear about it
+        for who in (1, 2, 50):  # 50 left
+            await db.earn(who, coins=20_000)
+            await him.buy(who, 20)
+        with patch("cogs.lottery.lottery_art.pot", return_value=b"x") as pot:
+            assert "at least 3 people" in (await him.cog.pot())["content"]
+        assert pot.call_args.args[:2] == (40_000, "40 tickets from 2 people")  # what 50 paid stays in it
+        await him.check(due + lottery.WEEK), await him.check(due + lottery.WEEK + 60)
+        [[post]] = him.posts
+        assert "Only 2 people here had" in post["content"] and "a draw needs 3" in post["content"] and isinstance(post["view"], lottery.Buy)
+        assert await db.tickets({1, 2}) == (60, 40, 2) and (await db.get("lottery"))["draw"] == due + 2 * lottery.WEEK
+        await him.buy(3, 1)
+        assert await him.check(due + 2 * lottery.WEEK)
+    with_lottery(check)
+
+
+def test_lottery_winner_is_shown_once_even_after_a_restart():
+    async def check(him, db):
+        due = (await him.cog.state())["draw"]
+        for who in (1, 2, 3):
+            await him.buy(who, 2)
+        him.fail = forbidden()
+        await him.check(due)
+        coins = [await db.coins(i) for i in (1, 2, 3)]
+        assert sum(coins) == 57_000 + 13_000 and not (await db.get("lottery"))["told"]
+        assert "Last winner" not in (await him.cog.pot())["content"]  # or people would read it there first
+        him.start_bot()
+        him.fail = None
+        await him.check(due + 60), await him.check(due + 80)
+        assert [len(p) for p in him.posts] == [3, 1] and [await db.coins(i) for i in (1, 2, 3)] == coins  # paid once
+        for who in (1, 2, 3):
+            await him.buy(who, 2)
+        him.fail, tried = forbidden(), 0
+        for i in range(20):
+            tried += bool(await him.check(due + lottery.WEEK + i * 20))
+        assert tried == lottery.TRIES and (await db.get("lottery"))["told"]  # drawing it is too much work to go on forever
+    with_lottery(check)
+
+
+def test_lottery_winner_isnt_given_away_and_never_drawn_again():
+    async def check(him, db):
+        due = (await him.cog.state())["draw"]
+        for who in (1, 2, 3):
+            await him.buy(who, 2)
+        said = []
+
+        async def reveal(show, *_, **__):
+            await show(content="x", attachments=[])
+            said.append((await him.cog.pot())["content"])  # while the draw is moving
+            raise asyncio.CancelledError  # and then the bot stops
+        with patch.object(him.bot.get_cog("Games"), "reveal", reveal), pytest.raises(asyncio.CancelledError):
+            await him.check(due)
+        assert "Last winner" not in said[0]
+        him.start_bot()
+        assert not await him.check(due + 60) and "Last winner" in (await him.cog.pot())["content"]
+    with_lottery(check)
+
+
+def test_tickets_are_told_again_when_the_connection_drops():
+    async def check(him, db):
+        for drops in (1, 2):
+            click = press(him, NS(id=drops))
+            click.message = NS(id=1, attachments=[NS(filename="lottery.jpg")])
+            real, fails = click.response.send_message, iter([aiohttp.ServerDisconnectedError()] * drops)
+
+            async def send(*args, **what):
+                for e in fails:
+                    raise e
+                return await real(*args, **what)
+            click.response.send_message = send
+            with patch.object(him.cog, "refresh", AsyncMock()) as refresh:
+                await him.cog.buy(answer.Press(click, says=True), 5)
+            assert refresh.await_count == 1 and (await db.tickets(range(9)))[0] == 5 * drops
+            assert [c.args[0][:20] for c in real.await_args_list] == ["You bought 5 tickets"] * (2 - drops)
+    with_lottery(check)
+
+
+def test_lottery_waits_while_the_server_cant_be_seen():
+    async def check(him, db):
+        due = (await him.cog.state())["draw"]
+        for who in (1, 2, 3):
+            await him.buy(who, 2)
+        him.guild.unavailable = True
+        assert not await him.check(due)
+        him.guild.unavailable = False
+        everyone = him.members[:]
+        del him.members[1:]  # connected again, and the list isn't in yet
+        assert not await him.check(due)
+        him.members[:] = everyone
+        await db.set("lockdown", {})
+        assert not await him.check(due) and await db.tickets({1, 2, 3}) == (6, 6, 3)
+        await db.run("DELETE FROM settings WHERE key = 'lockdown'")
+        him.guild.member_count = None  # just connected again, so nothing is known yet
+        assert not await him.check(due)
+        him.guild.member_count = 9
+        assert await him.check(due + 60)
+    with_lottery(check)
+
+
+def test_lottery_pot_is_drawn_once_for_a_crowd():
+    async def check(him, db):
+        post = NS(id=5, attachments=[NS(filename="lottery.jpg")], edit=AsyncMock())
+        with patch("cogs.lottery.MERGE", .05), patch("cogs.lottery.lottery_art.pot", return_value=b"x") as pot:
+            await asyncio.gather(*(him.buy(who, 2, post) for who in range(1, 8)))
+            assert post.edit.await_count == 1 and pot.call_args.args == (17_000, "14 tickets from 7 people", "500 each, 20 at most")
+            post.edit.side_effect = forbidden()  # it's gone, but they did buy it
+            assert "You bought 1 ticket" in await him.buy(1, 1, post)
+            assert pot.call_args.args[1] == "15 tickets from 7 people"
+            await him.buy(1, 1, NS(id=6, attachments=[NS(filename="result.jpg")], edit=post.edit))  # the last winner stays up
+            assert post.edit.await_count == 2
+    with_lottery(check)
+
+
+def test_lottery_buttons_and_command():
+    async def check(him, db):
+        sent = AsyncMock()
+        await Lottery.lottery.callback(him.cog, NS(defer=AsyncMock(), send=sent))
+        what = sent.await_args.kwargs
+        assert what["file"].filename == "lottery.jpg" and "at least 3 people" in what["content"] and f"<t:{(await him.cog.state())['draw']}:R>" in what["content"]
+        assert [(b.label, b.custom_id) for b in what["view"].children] == [(f"Buy {n}", f"lottery:{n}") for n in (1, 5, 20)]
+        click = press(him, NS(id=1))
+        click.message = NS(id=1, attachments=[])
+        await what["view"].children[1].callback(click)
+        assert "5 tickets" in told(click)[0]
+    with_lottery(check)
+
+
+def test_old_backup_never_draws_the_lottery_again(tmp_path):
+    async def go():
+        db = Database(tmp_path / "qwotuh.db")
+        await db.connect()
+        try:
+            for who in (1, 2, 3):
+                await db.earn(who, coins=1000)
+                await db.buy_tickets(who, 2, 500, 20)
+            await db.set("lottery", {"draw": 100, "last": None, "told": True})
+            copy = (await db.backup()).read_bytes()
+            state = await db.draw_lottery({1, 2, 3}, 500, 0, 3, 200)
+            await db.restore(copy)
+            assert await db.get("lottery") == state and state["draw"] == 200
+            assert await db.tickets({1, 2, 3}) == (6, 6, 3)  # what they paid with is gone in the copy too, so they're in the next one
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+def test_lottery_pictures():
+    coin, robot = (config.ROOT / "assets" / "roles" / "qcoin.png").read_bytes(), (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    for coins, sold in ((10_000, "No tickets sold yet"), (12_000_000, "24,000 tickets from 1,200 people")):
+        assert Image.open(io.BytesIO(lottery_art.pot(coins, sold, "500 each, 20 at most"))).size == (1120, 630)
+    far = lottery_art.ROOM - lottery_art.BALL / 2
+    for n, spots in enumerate(lottery_art.tumble()):
+        inside = spots if n < lottery_art.FLY + lottery_art.DROP else spots[1:]  # the winner's is out by then
+        assert len(inside) >= lottery_art.BALLS - 1 and max(x * x + y * y for x, y in inside) < (far + 6) ** 2
+        near = min(((a - c) ** 2 + (b - d) ** 2) ** .5 for (a, b), (c, d) in itertools.combinations(inside, 2))
+        assert near > lottery_art.BALL * .7, n  # they never go through each other
+    for others in ([], [coin] * 2, [coin] * 11):
+        what = robot, others, "W" * 32, 1_250_000, "with 20 of 2,480 tickets"
+        gif, seconds = lottery_art.draw(*what)
+        still = Image.open(io.BytesIO(lottery_art.drawn(*what))).convert("RGB")
+        assert len(gif) < 2_500_000 and 4 < seconds < 8 and still.size == (1120, 630)
+        moving = Image.open(io.BytesIO(gif))
+        moving.seek(moving.n_frames - 1)
+        lies = (660, 20, 980, 480)  # the balls don't jump when the animation is swapped for the still
+        same = ImageChops.difference(moving.convert("RGB").resize(still.size).crop(lies), still.crop(lies))
+        assert max(ImageStat.Stat(same).mean) < 30
+
+
+# --- wanted posters ---
+async def wanted_server():
+    db, guild, shop = await open_shop()
+    people = [ShopMember(guild, i) for i in range(1, 6)]
+    for person in people:
+        person.mention, person.display_name = f"<@{person.id}>", f"n{person.id}"
+        await db.earn(person.id, coins=10_000)
+    shop.bot.get_cog("Economy").photos = AsyncMock(side_effect=lambda who: [b"x"] * len(who))
+    shop.bot.get_cog("Games").reveal = AsyncMock(return_value=True)
+    return db, shop, shop.bot.get_cog("Bounties"), people
+
+
+def with_bounties(check):
+    async def go():
+        db, shop, cog, people = await wanted_server()
+        try:
+            await check(db, shop, cog, people)
+        finally:
+            await db.close()
+    asyncio.run(go())
+
+
+async def put_bounty(cog, by, on, coins, crime=None):
+    """Returns what's on the poster."""
+    await Bounties.bounty.callback(cog, NS(author=by, defer=AsyncMock(), send=AsyncMock()), on, coins, crime=crime)
+    _, moving, still, text = cog.bot.get_cog("Games").reveal.await_args.args
+    assert moving.args == still.args and on.mention in text
+    return moving.args[2:]
+
+
+def test_bounties_add_up_and_cost_earned_coins():
+    async def check(db, shop, cog, people):
+        a, b, c, *_ = people
+        assert await put_bounty(cog, a, c, 4000, "stealing my snacks") == ("for stealing my snacks", 4000)
+        assert (await put_bounty(cog, b, c, 1500))[1] == 5500  # on top of the other one
+        assert [await db.coins(p.id) for p in (a, b, c)] == [6000, 8500, 10_000]
+        await db.earn(a.id, gifted=50_000)
+        for on, coins in ((c, 6001), (a, 1000), (NS(bot=True), 1000)):  # too much, themselves, a bot
+            with pytest.raises(commands.BadArgument):
+                await put_bounty(cog, a, on, coins)
+        assert (await db.user(a.id))["coins"] == 6000 and await db.bounty(c.id) == 5500 and await db.bounty(a.id) == 0
+    with_bounties(check)
+
+
+def test_posters_only_say_what_they_can():
+    async def check(db, shop, cog, people):
+        assert cog.crime("for  being “too” good 😎") == 'for being "too" good'
+        assert cog.crime("he’s late") == "for he's late"
+        for empty in (None, "😎😎", " "):
+            assert cog.crime(empty)[4:] in CRIMES
+        for bad in ("a slur", "sl😎ur"):  # also once the symbols are gone
+            with pytest.raises(commands.BadArgument):
+                await put_bounty(cog, people[0], people[1], 1000, bad)
+        assert await db.coins(people[0].id) == 10_000
+        assert max(len(f"for {c}") for c in CRIMES) <= 44
+    with_bounties(check)
+
+
+def test_beating_someone_wanted_collects_the_bounty():
+    async def check(db, shop, cog, people):
+        a, b, c, d, _ = people
+        games, reveal = shop.bot.get_cog("Games"), shop.bot.get_cog("Games").reveal
+        await put_bounty(cog, a, c, 4000)
+        await put_bounty(cog, b, c, 1000)
+        await put_bounty(cog, a, b, 2000)
+
+        async def duel(host, rival, winner, bet=1000, heads=(0, 0)):
+            reveal.reset_mock()
+            game = Duel(games, host, rival, bet, [b"h", b"r"])
+            game.heads = heads
+            game.won, game.film = [host, rival].index(winner), asyncio.ensure_future(asyncio.sleep(0))
+            await game.accept.callback(press(shop, rival))
+            return [(call.args[3], *call.args[1].args) for call in reveal.await_args_list[1:]]  # what came after the fight
+        assert await duel(d, c, d, 999) == [] and await db.bounty(c.id) == 5000  # a friend can't get it for almost nothing
+        await db.earn(c.id, coins=999), await db.spend(d.id, 999)
+        [(text, *poster)] = await duel(d, c, d, heads=(0, 5000))
+        assert "already gone" not in reveal.await_args_list[0].args[3]
+        assert poster == [b"r", "n3", "caught by n4", 5000, True] and "**n4** caught **n3**" in text and "**5,000**" in text
+        assert await db.coins(d.id) == 10_000 + 1000 + 5000 and await db.coins(c.id) == 9_000
+        assert await duel(d, c, d, heads=(0, 5000)) == [] and await db.coins(d.id) == 17_000  # only once
+        assert "The bounty on <@3> was already gone." in reveal.await_args.args[3]
+        assert await duel(b, c, c) == [
+            (f"🚨 **n3** caught **n2** and collects the bounty of **2,000** {config.COIN}", b"h", "n2", "caught by n3", 2000, True)]
+        assert await db.one("SELECT * FROM bounties") is None
+    with_bounties(check)
+
+
+def test_whoever_beats_enough_people_keeps_the_bounty():
+    async def check(db, shop, cog, people):
+        a, b, c, d, e = people
+        await put_bounty(cog, a, c, 4000)
+        for _ in range(WINS + 1):
+            assert await db.end_duel(c.id, a.id, 0, WINS) == (None, 0, 0)  # the same one again and again doesn't count
+        await put_bounty(cog, b, c, 1000)  # this one came later, so it takes longer
+        assert await db.end_duel(c.id, d.id, 0, 0) == (None, 0, 0)  # the bet was too low
+        assert await db.end_duel(c.id, b.id, 0, WINS) == (None, 0, 0)
+        assert await db.end_duel(c.id, d.id, 0, WINS) == (None, 0, 4000)
+        assert await db.coins(c.id) == 14_000 and await db.bounty(c.id) == 1000
+        await put_bounty(cog, b, a, 3000)
+        assert await db.end_duel(c.id, a.id, 0, WINS) == (None, 3000, 1000)  # both at once
+        games = shop.bot.get_cog("Games")
+        games.reveal.reset_mock()
+        games.reveal.side_effect = [forbidden(), True]  # the first can't be shown
+        await cog.show(NS(send=AsyncMock()), c, a, [b"c", b"a"], ["n3", "n1"], (3000, 1000))
+        assert [c.args[1].args for c in games.reveal.await_args_list] == [(b"a", "n1", "caught by n3", 3000, True), (b"c", "n3", f"beat {WINS} people", 1000, False)]
+    with_bounties(check)
+
+
+def test_duel_that_cant_be_saved_costs_nobody_anything():
+    async def check(db, shop, cog, people):
+        a, b, c, *_ = people
+        await put_bounty(cog, c, b, 1000)
+        await db.run("UPDATE users SET coins = 500, gifted = 9000 WHERE user_id = ?", b.id)  # gifts can't be gambled
+        assert await db.end_duel(a.id, b.id, 2000, WINS) == await db.end_duel(b.id, a.id, 2000, WINS) == (b.id, 0, 0)
+        assert await db.end_duel(b.id, 404, 1, WINS) == (404, 0, 0)  # someone who never earned any
+        with patch.object(db.conn, "commit", side_effect=OSError("disk full")), pytest.raises(OSError):
+            await db.end_duel(a.id, b.id, 500, WINS)
+        assert [(await db.user(p.id))["coins"] for p in (a, b)] == [10_000, 500] and await db.bounty(b.id) == 1000
+        assert await db.end_duel(a.id, b.id, 500, WINS) == (None, 1000, 0)
+        assert [(await db.user(p.id))["coins"] for p in (a, b)] == [11_500, 0]
+    with_bounties(check)
+
+
+def test_coins_move_in_one_save():
+    """If the bot stops between two saves, coins would be gone or come twice."""
+    async def check(db, shop, cog, people):
+        a, b, c, *_ = people
+        await db.set("lottery", {"draw": 1, "last": None, "told": True})
+        game = Duel(shop.bot.get_cog("Games"), a, b, 1000, [b"a", b"b"])
+        game.film = asyncio.ensure_future(asyncio.sleep(0))
+        for what in (
+            lambda: db.buy_tickets(a.id, 5, 500, 20), lambda: db.draw_lottery({a.id}, 500, 0, 1, 2), lambda: db.add_bounty(c.id, a.id, 1000, 5),
+            lambda: db.end_bounties(9), lambda: db.add_bounty(b.id, c.id, 1000, 5), lambda: game.accept.callback(press(shop, b)),
+        ):
+            with patch.object(db.conn, "commit", AsyncMock(wraps=db.conn.commit)) as saves:
+                await what()
+            assert saves.await_count == 1
+    with_bounties(check)
+
+
+def test_everyone_hears_their_bounty_is_back():
+    async def check(db, shop, cog, people):
+        sent = AsyncMock(side_effect=[None, aiohttp.ServerDisconnectedError(), None])
+        gifts = NS(bot=NS(get_user=lambda _: NS(send=sent)))
+        shop.bot.get_cog("Gifts").tell = partial(Gifts.tell, gifts)
+        for payer in people[:3]:
+            await db.add_bounty(people[4].id, payer.id, 1000, 5)
+        await cog.give_back.coro(cog)
+        assert sent.await_count == 3
+    with_bounties(check)
+
+
+def test_bounties_go_back_when_nobody_collects():
+    async def check(db, shop, cog, people):
+        a, b, c, *_ = people
+        tell = shop.bot.get_cog("Gifts").tell
+        await put_bounty(cog, a, c, 4000)
+        await cog.give_back.coro(cog)
+        assert await db.coins(a.id) == 6000 and not tell.await_count
+        await db.run("UPDATE bounties SET until = 5")
+        await put_bounty(cog, b, c, 1000)
+        c.display_name = "n3](https://x.y)"
+        for _ in range(2):
+            await cog.give_back.coro(cog)
+        assert [await db.coins(p.id) for p in (a, b)] == [10_000, 9000] and await db.bounty(c.id) == 1000
+        [told] = tell.await_args_list
+        assert told.args[0] == a.id and "Nobody caught n3" in told.args[1] and "](" not in told.args[1] and "**4,000**" in told.args[1]
+    with_bounties(check)
+
+
+def test_wanted_shows_the_most_wanted():
+    async def check(db, shop, cog, people):
+        a, b, c, d, e = people
+        ctx = NS(author=a, guild=shop.bot.home, defer=AsyncMock(), send=AsyncMock())
+        await Bounties.wanted.callback(cog, ctx)
+        assert "Nobody is wanted" in ctx.send.await_args.args[0]
+        for on, coins in ((b, 1000), (c, 3000), (d, 2000), (e, 1500)):
+            await put_bounty(cog, a, on, coins)
+        await db.add_bounty(404, b.id, 9000, time.time() + 99)  # someone who left
+        with patch("cogs.bounties.bounty_art.board", return_value=b"x") as board:
+            await Bounties.wanted.callback(cog, ctx)
+        assert [(name, coins) for _, name, coins in board.call_args.args[0]] == [("n3", 3000), ("n4", 2000), ("n5", 1500)]
+        text = ctx.send.await_args.args[0]
+        places = [text.index(f"**{p.display_name}**") for p in (c, d, e, b)]
+        assert places == sorted(places) and "404" not in text and "<@" not in text
+        assert ctx.send.await_args.kwargs["allowed_mentions"].users is False
+        assert cog.stakes((a, c), [0, 3000], True) == f"\n🤠 <@3> is wanted. Beating them also gets you **3,000** {config.COIN}"
+        assert "only duels for 1,000 or more count" in cog.stakes((a, c), [0, 3000], False) and not cog.stakes((a, c), [0, 0], True)
+    with_bounties(check)
+
+
+def test_poster_pictures():
+    robot, size = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes(), (bounty_art.W, bounty_art.H)
+    for moving, still, *what in (
+        (bounty_art.nail_up, bounty_art.nailed, "W" * 32, "for " + "m" * 40, 10**9), (bounty_art.nail_up, bounty_art.nailed, "x", "for x", 1000),
+        (bounty_art.close, bounty_art.closed, "W" * 32, "caught by " + "W" * 32, 10**9, True), (bounty_art.close, bounty_art.closed, "x", "beat 3 people", 5, False),
+    ):
+        gif, seconds = moving(robot, *what)
+        end, film = Image.open(io.BytesIO(still(robot, *what))).convert("RGB"), Image.open(io.BytesIO(gif))
+        film.seek(film.n_frames - 1)
+        assert len(gif) < 1_200_000 and seconds < 4 and end.size == size and film.size == (size[0] // 2, size[1] // 2)
+        assert max(ImageStat.Stat(ImageChops.difference(film.convert("RGB").resize(size), end)).mean) < 12  # it ends as what comes after it
+    for many in (1, 2, 3):
+        assert Image.open(io.BytesIO(bounty_art.board([(robot, "x", 1000)] * many))).size == (1120, 630)
