@@ -34,7 +34,7 @@ from cogs.fun import ANSWERS, Fun, rps_result
 from cogs.games import BOOST, BOX, BOX_PRICE, SLOTS, WINS, Duel, Games, slot_payout
 from cogs.gifts import EVERY as EVERY_TIKTOK, LINES, MOST, Gifts
 from cogs.giveaways import Giveaways
-from cogs import heists, lottery
+from cogs import bosses, heists, lottery, potato, trivia
 from cogs.health import DAILY_MAX, NEEDED, Health
 from cogs.live import BLIND_ROUNDS, Live
 from cogs.logs import Logs, RAID_JOINS
@@ -47,7 +47,7 @@ from cogs.streaks import Streaks
 from cogs.utility import Utility
 from cogs.voice import Voice
 from cogs.welcome import Welcome
-from core import answer, ball_art, bounty_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, lottery_art, pp_art, shop_art, show_art, social_art, stash_art, streak_art, streaks, wheel_art
+from core import answer, ball_art, bounty_art, cards, config, drawing, duel_art, game_art, heist_art, lookup, lottery_art, party_art, pp_art, shop_art, show_art, social_art, stash_art, streak_art, streaks, wheel_art
 from core.blueprint import LAYOUT, ROLES
 from core.db import Database
 from core.live import IDLE, MAX_BLIND, MAX_BLIND_MANUAL, MISSES_TO_END, RESUME_WINDOW, TikTok, read_avatar, read_fans, read_room, read_videos, step
@@ -5134,7 +5134,7 @@ def test_heist_lobby(undrawn):
         h.script = [[(rich, "join"), (host, "start")]]
         await h.db.run("UPDATE users SET coins = 0")  # spent while they were waiting
         await h.cog.rob(host, 500, h.show)
-        assert "heist is off" in h.texts()[-1] and not await h.db.all("SELECT * FROM stakes")
+        assert "so it's off" in h.texts()[-1] and not await h.db.all("SELECT * FROM stakes")
         await h.db.close()
     asyncio.run(go())
 
@@ -5430,7 +5430,7 @@ def test_heist_draws_while_discord_answers(undrawn):
         heists.drawing.draw = draw
         with rigged(["blue"], []), pytest.raises(InterruptedError):
             await h.cog.rob(me, 500, show)
-        assert log == ["lobby", "wires", "buttons gone", "snip", "buttons gone"]
+        assert log == ["lobby", "buttons gone", "wires", "snip", "buttons gone"]
         await h.db.close()
     asyncio.run(go())
 
@@ -6032,3 +6032,531 @@ def test_poster_pictures():
         assert max(ImageStat.Stat(ImageChops.difference(film.convert("RGB").resize(size), end)).mean) < 12  # it ends as what comes after it
     for many in (1, 2, 3):
         assert Image.open(io.BytesIO(bounty_art.board([(robot, "x", 1000)] * many))).size == (1120, 630)
+
+
+# --- hot potato ---
+@pytest.fixture
+def quick_party(monkeypatch):
+    """Nothing gets drawn, and nobody waits for an animation."""
+    for module in (potato, bosses, trivia):
+        monkeypatch.setattr(module, "drawing", NS(draw=AsyncMock(return_value=b"x")))
+    for name in party_art.SECONDS:
+        monkeypatch.setitem(party_art.SECONDS, name, 0)
+    for module in (potato, trivia):
+        monkeypatch.setattr(module, "LOOK", 0)
+    monkeypatch.setattr(potato, "FUSE", (.05, .05))
+    monkeypatch.setattr(potato, "LAST", (.05, .05))
+
+
+def people_in(guild, many: int) -> list:
+    out = [ShopMember(guild, n) for n in range(1, many + 1)]
+    for one in out:
+        one.mention, one.display_name = f"<@{one.id}>", f"player {one.id}"
+    return out
+
+
+def test_potato_only_the_holder_throws():
+    async def go():
+        h = await heist_bot()
+        people = people_in(h.guild, 4)
+        outsider, now = people.pop(), potato.Round(people)
+        now.light()
+        now.holder = people[0]
+        now.turn()
+        assert [b.disabled for b in now.children] == [True, False, False] and str(now.children[0].emoji) == "🥔" and not now.children[1].emoji
+        await now.throw(people[1], click := press(h.cog, outsider))
+        assert click.response.send_message.await_args.kwargs["ephemeral"] and now.holder == people[0]
+        await now.throw(people[2], click := press(h.cog, people[1]))
+        assert click.response.defer.await_count == 1 and now.holder == people[0]  # quietly, because everyone is pressing
+        await now.throw(people[1], click := press(h.cog, people[0]))
+        assert now.holder == people[1] and "<@2> has it" in changes(click)[0]["content"] and changes(click)[0]["view"] is now
+        assert [b.disabled for b in now.children] == [True, True, False]  # not straight back
+        await now.throw(people[0], press(h.cog, people[1]))
+        assert now.holder == people[1]
+        now.done.set()  # it blew up
+        await now.throw(people[2], press(h.cog, people[1]))
+        assert now.holder == people[1]
+
+        two = potato.Round(people[:2])
+        two.light()
+        for _ in range(3):  # with only two left it does go straight back
+            before = two.holder
+            await two.throw(next(m for m in people[:2] if m != before), press(h.cog, before))
+            assert two.holder != before
+        for error in (aiohttp.ServerDisconnectedError(), discord.NotFound(NS(status=404, reason="gone"), "gone")):
+            late, before = press(h.cog, two.holder), two.holder  # the answer got lost, but the post has to say who has it
+            late.message.edit = AsyncMock()
+            late.response.edit_message.side_effect = late.edit_original_response.side_effect = error
+            await two.throw(next(m for m in people[:2] if m != before), late)
+            assert f"{two.holder.mention} has it" in late.message.edit.await_args.kwargs["content"] and two.holder != before
+        people[0].display_name = people[1].display_name = "the same long name"
+        people[0].name, people[1].name = "one", "two"
+        assert [b.label for b in potato.Round(people[:3]).children] == ["one", "two", "player 3"]
+        eight = potato.Round(people_in(h.guild, 8))
+        assert [b.row for b in eight.children] == [0, 0, 1, 1, 2, 2, 3, 3] and all(len(b.label) <= 14 for b in eight.children)
+        await h.db.close()
+    asyncio.run(go())
+
+
+def potato_game(h, people, lose=None):
+    """Everyone joins. `lose` is which post gets lost, by the word it has."""
+    async def show(**what):
+        if lose and lose[0] in (what.get("content") or ""):
+            raise lose[1]
+        h.shown.append(what)
+        if isinstance(view := what.get("view"), potato.Table):
+            for member in people[1:]:
+                await view.join.callback(press(h.cog, member))
+            await view.start.callback(press(h.cog, people[0]))
+        return NS(id=7, channel=NS(id=8))
+    return patch("cogs.heists.stage", lambda send: show)
+
+
+def test_potato_last_one_standing_gets_every_bet(undrawn, quick_party):
+    async def go():
+        h = await heist_bot()
+        game, people = potato.Potato(h.cog.bot), people_in(h.guild, 5)
+        for one in people:
+            await h.db.earn(one.id, coins=1000)
+        ctx = NS(author=people[0], channel=NS(id=8, mention="#x"), defer=AsyncMock(), send=AsyncMock())
+        with potato_game(h, people):
+            await potato.Potato.potato.callback(game, ctx, 400)
+        assert sorted([await h.db.coins(p.id) for p in people]) == [600] * 4 + [2600]
+        winner = [p for p in people if await h.db.coins(p.id) == 2600][0]
+        assert f"{winner.mention} is the last one standing and gets **2,000**" in h.texts()[-1] and h.shown[-1]["view"] is None
+        assert sum("BOOM" in text for text in h.texts()) == 4 and not await h.db.all("SELECT * FROM stakes")
+        assert h.cog.channel is None and await h.db.get("heist") is None
+
+        with potato_game(h, people[:1]), patch.object(heists, "JOIN", .05):  # alone: can't start, and then nobody came
+            before = [await h.db.coins(p.id) for p in people]
+            await potato.Potato.potato.callback(game, ctx, 400)
+        assert "Nobody else joined" in h.texts()[-1] and [await h.db.coins(p.id) for p in people] == before
+        h.cog.channel = NS(mention="#y")
+        with pytest.raises(commands.BadArgument, match="already a game"):  # one at a time, because the bets are in the same place
+            await potato.Potato.potato.callback(game, ctx, 400)
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_potato_that_breaks_off_pays_everyone_back(undrawn, quick_party):
+    async def go():
+        gone = discord.NotFound(NS(status=404, reason="gone"), "gone")
+        for word, error, raised, has in (
+            ("is out.", RuntimeError("x"), RuntimeError, [1000] * 3), ("is out.", gone, commands.BadArgument, [600, 1000, 1000]),
+            ("has it!", aiohttp.ServerDisconnectedError(), aiohttp.ServerDisconnectedError, [1000] * 3),
+            ("last one standing and", gone, commands.BadArgument, [600, 600, 1800]),
+        ):
+            h = await heist_bot()
+            game, people = potato.Potato(h.cog.bot), people_in(h.guild, 3)
+            for one in people:
+                await h.db.earn(one.id, coins=1000)
+            ctx = NS(author=people[0], channel=NS(id=8, mention="#x"), defer=AsyncMock(), send=AsyncMock())
+            with potato_game(h, people, (word, error)), pytest.raises(raised) as said:
+                await potato.Potato.potato.callback(game, ctx, 400)
+            assert sorted([await h.db.coins(p.id) for p in people]) == has and not await h.db.all("SELECT * FROM stakes")
+            assert ("last one standing" in str(said.value)) == (has[-1] == 1800)
+            if raised not in (commands.BadArgument,):
+                assert "broke off" in h.texts()[-1]
+            await h.db.close()
+    asyncio.run(go())
+
+
+def test_potato_deleted_in_the_middle_of_a_round(undrawn, quick_party):
+    async def go():
+        h = await heist_bot()
+        game, people = potato.Potato(h.cog.bot), people_in(h.guild, 2)
+        for one in people:
+            await h.db.earn(one.id, coins=1000)
+        ctx, deleted = NS(author=people[0], channel=NS(id=8, mention="#x"), defer=AsyncMock(), send=AsyncMock()), []
+        with potato_game(h, people):
+            show = heists.stage(None)
+
+            async def gone(**what):
+                if deleted:
+                    raise discord.NotFound(NS(status=404, reason="gone"), "gone")
+                if isinstance(what.get("view"), potato.Round):
+                    deleted.append(what["view"])
+                return await show(**what)
+            with patch("cogs.heists.stage", lambda send: gone), pytest.raises(commands.BadArgument, match="still in play"):
+                await potato.Potato.potato.callback(game, ctx, 400)
+        assert deleted and [await h.db.coins(p.id) for p in people] == [1000, 1000]  # nobody could throw it anymore
+
+        await h.db.run("INSERT INTO rooms VALUES (5)")  # whoever owns a voice room can delete it
+        ctx.channel = NS(mention="#room", id=5)
+        with pytest.raises(commands.BadArgument, match="normal channel"):
+            await potato.Potato.potato.callback(game, ctx, 400)
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_a_restart_right_after_the_end_says_how_it_went(undrawn, quick_party):
+    async def go():
+        h = await heist_bot()
+        post = NS(edit=AsyncMock())
+        h.cog.bot.get_channel = lambda id: NS(get_partial_message=lambda id: post)
+        game, people, saved = potato.Potato(h.cog.bot), people_in(h.guild, 2), []
+        for one in people:
+            await h.db.earn(one.id, coins=1000)
+
+        async def stop(*_):
+            saved.append(await h.db.get("heist"))
+            raise asyncio.CancelledError
+        ctx = NS(author=people[0], channel=NS(id=8, mention="#x"), defer=AsyncMock(), send=AsyncMock())
+        with potato_game(h, people), patch.object(potato.Potato, "blow_up", stop), pytest.raises(asyncio.CancelledError):
+            await potato.Potato.potato.callback(game, ctx, 400)
+        await h.db.set("heist", saved[0])
+        await h.cog.on_ready()
+        assert "last one standing" in post.edit.await_args.kwargs["content"] and post.edit.await_args.kwargs["view"] is None
+        await h.db.set("heist", [8, 7])
+        await h.cog.on_ready()
+        assert post.edit.await_args.kwargs == heists.BROKE_OFF
+        await h.db.close()
+    asyncio.run(go())
+
+
+# --- bosses ---
+async def boss_bot():
+    h = await heist_bot()
+    cog = bosses.Bosses(h.cog.bot)
+    return h, cog, people_in(h.guild, 4)
+
+
+def rolls(damage: int, crit: int = 99):
+    return patch("cogs.bosses.random", NS(randint=lambda *_: damage, randrange=lambda _: crit, uniform=lambda low, _: low))
+
+
+def test_boss_hits_blocks_and_smashes():
+    async def go():
+        h, cog, people = await boss_bot()
+        fight = bosses.Fight(party_art.BOSSES["slime"], {p.id: p for p in people[:2]})
+        assert fight.health == 2 * bosses.HEALTH
+
+        async def hits(who, damage, crit=99):
+            before, fight.ready = fight.health, {}
+            with rolls(damage, crit):
+                await fight.hit.callback(click := press(h.cog, who))
+            return before - fight.health, click
+        assert (await hits(people[0], 100))[0] == 100 and (await hits(people[0], 100, 0))[0] == 300
+        with rolls(100):
+            await fight.hit.callback(click := press(h.cog, people[0]))
+        assert click.response.defer.await_count == 1 and fight.damage[1] == 400  # too soon after the last one
+        assert (await hits(people[2], 100))[0] == 100 and people[2].id in fight.people  # anyone can still join in
+
+        await fight.block.callback(click := press(h.cog, people[0]))
+        assert "Not yet" in click.response.send_message.await_args.args[0] and not fight.blocks
+        fight.raging = True
+        assert "Block" in fight.words() and "Nobody is blocking" in fight.words()
+        await fight.block.callback(press(h.cog, people[0]))
+        assert (await hits(people[0], 100))[0] == 0  # it's one or the other
+        assert (await hits(people[1], 100))[0] == 100  # greedy
+        fight.smash()
+        assert set(fight.out) == {2, 3} and fight.strong == {1} and "Knocked out: <@2>, <@3>" in fight.words() and not fight.raging
+        assert (await hits(people[1], 100))[0] == 0 and (await hits(people[0], 100))[0] == 200 and (await hits(people[0], 100))[0] == 100
+        await fight.block.callback(click := press(h.cog, people[1]))  # the picture still said to block
+        assert "Too late" in click.response.send_message.await_args.args[0]
+        fight.out = {2: time.time() - 1}
+        assert (await hits(people[1], 100))[0] == 100 and "Knocked out" not in fight.words()
+        fight.health = 50
+        assert (await hits(people[1], 100))[0] == 50 and fight.done.is_set()  # never more than it has left
+        assert (await hits(people[0], 100))[0] == 0 and fight.damage == {1: 700, 2: 250, 3: 100}
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_boss_gets_weaker_when_people_fall_asleep():
+    async def go():
+        h, cog, people = await boss_bot()
+        for hit, blocks, left, asleep in (([1], [], 1, {2, 3}), ([1], [2], 2, {3}), ([1, 2], [3], 3, set()), ([], [], 1, {1, 2, 3}), ([4], [4], 1, {1, 2, 3})):
+            fight = bosses.Fight(party_art.BOSSES["goose"], {p.id: p for p in people[:3]})
+            for n in hit:
+                with rolls(100):
+                    await fight.hit.callback(press(h.cog, people[n - 1]))
+            fight.raging = True
+            for n in blocks:
+                await fight.block.callback(press(h.cog, people[n - 1]))
+            fight.smash()
+            assert fight.most == left * bosses.HEALTH and fight.health == fight.most - 100 * len(hit)
+            assert ("fell asleep" in fight.words()) == bool(asleep) and all(f"<@{n}>" in fight.words() for n in asleep)
+            before = fight.health
+            fight.smash()  # by now the others stopped too, and only what's left of their part goes away
+            assert fight.most == bosses.HEALTH and fight.health >= before - bosses.HEALTH * (left - 1)
+            now = fight.health
+            fight.smash()  # each of them only once
+            assert fight.health == now and fight.most == bosses.HEALTH
+
+        crowded = {10 ** 18 + n: ShopMember(h.guild, 10 ** 18 + n) for n in range(80)}
+        fight = bosses.Fight(party_art.BOSSES["goose"], dict(crowded))
+        with rolls(100, 0):
+            for n in range(3):
+                await fight.hit.callback(press(h.cog, crowded[10 ** 18 + n]))
+        fight.raging = True
+        for who in list(crowded.values())[:40]:
+            await fight.block.callback(press(h.cog, who))
+        assert len(fight.words()) < 2000
+        fight.smash()
+        assert len(fight.words()) < 1500 and "fell asleep" in fight.words() and "Knocked out" in fight.words()
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_boss_health_is_never_old_for_long():
+    """Everyone keeps pressing while Discord is slow, and the post still keeps up."""
+    async def go():
+        h, cog, _ = await boss_bot()
+        people, shown = people_in(h.guild, 30), []
+        fight = bosses.Fight(party_art.BOSSES["robot"], {p.id: p for p in people})
+
+        def slowly(member):
+            async def edit(**what):
+                await asyncio.sleep(.05)
+                shown.append(time.time())
+
+            async def defer():
+                await asyncio.sleep(.05)
+            click = press(h.cog, member)
+            click.response.edit_message = click.edit_original_response = edit
+            click.response.defer = defer
+            return click
+        start, pressing = time.time(), []
+        with rolls(1):
+            for who in people * 2:
+                fight.ready.clear()
+                pressing.append(asyncio.ensure_future(fight.hit.callback(slowly(who))))
+                await asyncio.sleep(.01)  # faster than Discord answers
+            await asyncio.gather(*pressing)
+        assert max(b - a for a, b in zip([start, *shown], shown)) < .3
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_boss_post_deleted_before_anyone_is_in(undrawn, quick_party):
+    async def go():
+        h, cog, people = await boss_bot()
+        gone = discord.NotFound(NS(status=404, reason="gone"), "gone")
+        for bulk in (False, True):
+            channel, post, _ = boss_channel(h, cog, [], None)
+            post.edit = AsyncMock(side_effect=gone)
+            assert await cog.arrive(channel)
+            await cog.on_raw_message_delete(NS(message_id=5))
+            assert cog.fight
+            await asyncio.sleep(.01)
+            await (cog.on_raw_bulk_message_delete(NS(message_ids={77})) if bulk else cog.on_raw_message_delete(NS(message_id=77)))
+            await asyncio.wait_for(cog.fight, 1)
+            assert cog.fight is None and await h.db.get("boss") is None  # so the next one can come
+        await h.db.close()
+    asyncio.run(go())
+
+
+def boss_channel(h, cog, people, plays):
+    """A channel where `people` join as soon as a boss shows up. `plays` gets the fight when it starts."""
+    post, shown = NS(id=77, delete=AsyncMock()), []
+
+    async def edit(**what):
+        shown.append(what)
+        if isinstance(view := what.get("view"), bosses.Fight) and not plays.started:
+            plays.started = True
+            asyncio.ensure_future(plays(view))
+
+    async def send(text, files, view):
+        shown.append({"content": text, "view": view})
+        for member in people:
+            asyncio.ensure_future(view.join.callback(press(h.cog, member)))
+        return post
+    post.edit = edit
+    if plays:
+        plays.started = False
+    return NS(id=8, mention="#x", send=AsyncMock(side_effect=send)), post, shown
+
+
+def test_boss_pays_a_coin_for_each_point_of_damage(undrawn, quick_party):
+    async def go():
+        h, cog, people = await boss_bot()
+
+        async def plays(fight):
+            for who in (people[0], people[1], people[1]):
+                fight.ready.clear()
+                with rolls(bosses.HEALTH * 2 // 5 * (1 if who == people[0] else 2)):
+                    await fight.hit.callback(press(h.cog, who))
+        channel, post, shown = boss_channel(h, cog, people[:2], plays)
+        with patch.object(bosses, "JOIN", .05):
+            assert await cog.due() and await cog.arrive(channel)
+            assert not await cog.arrive(channel) and not await cog.due()  # one at a time
+            assert await h.db.get("boss") == [8, 77]  # so a restart can say it left
+            await cog.fight
+        damage = bosses.HEALTH * 2 // 5
+        assert [await h.db.coins(p.id) for p in people] == [damage, 2 * bosses.HEALTH - damage + bosses.BEST, 0, 0]
+        assert "is down!" in shown[-1]["content"] and shown[-1]["view"] is None and shown[-1]["attachments"]
+        assert "<@2> hit it the hardest" in shown[-1]["content"] and cog.fight is None and await h.db.get("boss") is None
+        who = (await h.db.get("last_boss"))["who"]
+        assert not await cog.due()  # about once a day
+        with patch("time.time", return_value=time.time() + bosses.EVERY + 1):
+            assert await cog.due()
+        for _ in range(8):  # never the same one twice in a row
+            with patch.object(bosses, "WAIT", .02):  # nobody comes
+                channel, post, _ = boss_channel(h, cog, [], plays)
+                assert await cog.arrive(channel)
+                await cog.fight
+            assert post.delete.await_count == 1 and (now := (await h.db.get("last_boss"))["who"]) != who
+            who = now
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_boss_that_gets_away_or_breaks_off_pays_nothing(undrawn, quick_party):
+    async def go():
+        h, cog, people = await boss_bot()
+
+        async def plays(fight):
+            with rolls(100):
+                await fight.hit.callback(press(h.cog, people[0]))
+        with patch.object(bosses, "JOIN", .05), patch.object(bosses, "TIME", .4), patch.object(bosses, "GAP", (.1, .1)), patch.object(bosses, "WIND", .05):
+            channel, post, shown = boss_channel(h, cog, people[:1], plays)
+            await cog.arrive(channel)
+            await cog.fight
+            assert "got away" in shown[-1]["content"] and f"{bosses.HEALTH - 100:,} health left" in shown[-1]["content"] and shown[-1]["view"] is None
+            assert any("going to smash" in what.get("content", "") for what in shown) and any("Knocked out" in what.get("content", "") for what in shown)
+            for error, says in ((RuntimeError("x"), True), (discord.NotFound(NS(status=404, reason="gone"), "gone"), False)):
+                channel, post, shown = boss_channel(h, cog, people[:1], plays)
+                with patch.object(bosses.Fight, "smash", side_effect=error):
+                    await cog.arrive(channel)
+                    await cog.fight
+                assert ("boss left" in shown[-1].get("content", "")) == says and cog.fight is None and await h.db.get("boss") is None
+        assert await h.db.coins(1) == 0
+        channel = NS(send=AsyncMock(side_effect=discord.Forbidden(NS(status=403, reason="no"), "no")))
+        with pytest.raises(discord.Forbidden):
+            await cog.arrive(channel)
+        assert cog.fight is None  # the next one can still come
+
+        post = NS(edit=AsyncMock())
+        h.cog.bot.get_channel = lambda id: NS(get_partial_message=lambda id: post)
+        await h.db.set("boss", [8, 77])
+        await cog.on_ready()  # the bot restarted in the middle
+        assert "boss left" in post.edit.await_args.kwargs["content"] and await h.db.get("boss") is None
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_boss_comes_instead_of_a_drop_once_a_day():
+    async def go():
+        db, guild, drops, posted = await drop_bot()
+        cog = bosses.Bosses(drops.bot)
+        cogs = {**{name: drops.bot.get_cog(name) for name in ("Games", "Economy")}, "Bosses": cog}
+        drops.bot.get_cog, cog.arrive = cogs.get, AsyncMock()
+        message = NS(guild=guild, channel=guild.general, author=NS(id=1, bot=False))
+        with patch.object(drops, "is_time", return_value=True), patch.object(drops, "post", AsyncMock()) as post, patch("cogs.drops.lookup.channel", return_value=guild.general):
+            await drops.on_message(message)
+            assert cog.arrive.await_count == 1 and not post.await_count
+            await db.set("last_boss", {"at": time.time(), "who": "goose"})
+            await drops.on_message(message)
+            assert cog.arrive.await_count == 1 and post.await_count == 1
+        await db.close()
+    asyncio.run(go())
+
+
+# --- trivia ---
+def trivia_game(h, cog, answers):
+    """`answers` gets the question and returns who presses what, in order."""
+    async def show(**what):
+        h.shown.append(what)
+        if isinstance(view := what.get("view"), trivia.Question):
+            for member, pick in answers(view):
+                await view.press(pick, click := press(h.cog, member))
+                h.shown += changes(click)
+        return NS(id=7, channel=NS(id=8))
+    return patch("cogs.trivia.stage", lambda send: show)
+
+
+def test_trivia_pays_the_right_ones(undrawn, quick_party):
+    async def go():
+        h = await heist_bot()
+        cog, people = trivia.Trivia(h.cog.bot), people_in(h.guild, 3)
+        ctx = NS(author=people[0], channel=NS(mention="#x"), defer=AsyncMock(), send=AsyncMock())
+
+        def answers(question):  # the answers stay in order here, so A is right
+            return {1: [(people[1], 0), (people[0], 0), (people[0], 1)], 2: [(people[0], 3), (people[0], 0)], 3: [(people[2], 0)]}.get(question.number, [])
+        with trivia_game(h, cog, answers), patch.object(trivia, "THINK", .03), patch("cogs.trivia.random.shuffle"):
+            await trivia.Trivia.trivia.callback(cog, ctx)
+        assert [await h.db.coins(p.id) for p in people] == [300, 500, 500]  # the first answer counts, and 4 and 5 were quiet
+        said = h.texts()
+        assert any("<@2> was the fastest" in text for text in said) and any("Only <@3> got it, for **500**" in text for text in said)
+        assert any("Nobody got it" in text for text in said) and sum("Nobody answered" in text for text in said) == 2
+        assert said[-1].startswith("**That's the game!**\n1. <@2> got **500**") and cog.channel is None and await h.db.get("trivia") is None
+        locked = [text for text in said if "Locked in" in text]
+        assert locked and not any(answer in text for text in locked for q in cog.questions for answer in q[1:] if len(answer) > 8)
+
+        with pytest.raises(commands.BadArgument, match="next round"):
+            await trivia.Trivia.trivia.callback(cog, ctx)
+        last = await h.db.get("last_trivia")
+        assert len(last["asked"]) == trivia.MANY
+        seen = []
+        for _ in range(40):  # nothing comes back for a long time
+            await h.db.set("last_trivia", {**await h.db.get("last_trivia"), "at": 0})
+            with trivia_game(h, cog, lambda question: []), patch.object(trivia, "THINK", 0):
+                await trivia.Trivia.trivia.callback(cog, ctx)
+            seen.append((await h.db.get("last_trivia"))["asked"][-trivia.MANY:])
+        for i in range(20, 40):
+            assert not set(seen[i]) & {n for before in seen[i - 20:i] for n in before}
+        h.shown.clear()
+        await h.db.set("last_trivia", {"at": 0, "asked": []})
+        with trivia_game(h, cog, lambda question: []), patch.object(trivia, "THINK", 0):
+            await trivia.Trivia.trivia.callback(cog, ctx)
+        assert sum(isinstance(what.get("view"), trivia.Question) for what in h.shown) == 2  # nobody's there, so it stops
+        assert "Nobody got one right" in h.texts()[-1]
+        await h.db.close()
+    asyncio.run(go())
+
+
+def test_trivia_that_breaks_off_has_paid(undrawn, quick_party):
+    async def go():
+        for error, raised in ((RuntimeError("x"), RuntimeError), (discord.NotFound(NS(status=404, reason="gone"), "gone"), commands.BadArgument)):
+            h = await heist_bot()
+            cog, people = trivia.Trivia(h.cog.bot), people_in(h.guild, 1)
+            ctx = NS(author=people[0], channel=NS(mention="#x"), defer=AsyncMock(), send=AsyncMock())
+
+            def answers(question):
+                if question.number == 2:
+                    raise error
+                return [(people[0], 0)]
+            with trivia_game(h, cog, answers), patch.object(trivia, "THINK", .02), patch("cogs.trivia.random.shuffle"), pytest.raises(raised):
+                await trivia.Trivia.trivia.callback(cog, ctx)
+            assert await h.db.coins(1) == 500 and cog.channel is None and await h.db.get("trivia") is None
+            assert ("broke off" in h.texts()[-1]) == (raised is RuntimeError)
+            await h.db.close()
+    asyncio.run(go())
+
+
+def test_trivia_questions_fit():
+    questions = trivia.Trivia(None).questions
+    assert len(questions) == len({q[0] for q in questions}) > 200
+    for asked, *answers in questions:
+        assert len(answers) == len({a.lower() for a in answers}) == 4 and all(32 <= ord(c) < 127 for c in asked + "".join(answers))
+        lines, size = party_art.wrap(asked, 56, party_art.W - 150, 2)
+        assert len(lines) <= 2 and size >= 44, asked  # a third line would be under the faces
+        for one in answers:
+            lines, size = party_art.wrap(one, 50, 372, 2)
+            assert len(lines) <= 2 and size >= 34 and max(map(party_art.font(size).getlength, lines)) <= 372, one
+
+
+def test_party_pictures():
+    robot = (config.ROOT / "assets" / "bot" / "avatar.png").read_bytes()
+    loops = {"tick", *(f"{who}-{name}" for who in party_art.BOSSES for name in ("fight", "rage"))}
+    once = {"boom", "trivia", *(f"{who}-{name}" for who in party_art.BOSSES for name in ("arrive", "down", "away"))}
+    assert {path.stem for path in party_art.MADE.glob("*.gif")} == loops | once
+    for name in loops | once:
+        moving, long = Image.open(io.BytesIO(data := party_art.film(name))), 0
+        assert moving.size == (560, 315) and len(data) < 1_000_000
+        assert (moving.info.get("loop") == 0) == (name in loops), name
+        for i in range(moving.n_frames - (name in once)):
+            moving.seek(i)
+            long += moving.info["duration"]
+        if wait := party_art.SECONDS.get(name.split("-")[-1]):
+            assert long / 1000 < wait < long / 1000 + 3, name  # it plays to the end
+    assert all((party_art.ART / "duel" / boss.place / "arena.png").exists() for boss in party_art.BOSSES.values())
+    long = "W" * 32
+    for picture in (
+        party_art.table([robot], 100), party_art.table([robot] * heists.CREW, 10_000), party_art.burnt(robot, long, [robot] * 7, 80_000),
+        party_art.crowned(robot, long, 80_000), *(party_art.beaten(who, [(robot, long, 99_999)] * many) for who in party_art.BOSSES for many in (1, 2, 3)),
+        party_art.question("Why?", ["a"] * 4, 1, 5), party_art.question("W " * 45, [long[:24]] * 4, 5, 5, 3, [robot] * 8),
+        *(party_art.podium([(robot, long, 2500)] * many) for many in (1, 2, 3)),
+    ):
+        assert Image.open(io.BytesIO(picture)).size == (1120, 630) and len(picture) < 400_000

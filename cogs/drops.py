@@ -46,10 +46,10 @@ GOLDEN = 3  # times as often while he's live
 GAP, MESSAGES, PEOPLE, EVERY = 25 * 60, (10, 25), 2, 60
 
 
-def crowd(people: list[int]) -> str:
+def crowd(people: list[int], most: int = 25) -> str:
     """A message has no room for a hundred names."""
-    more = len(people) - 25
-    return ", ".join(f"<@{u}>" for u in people[:25]) + (f" and {more} more" if more > 0 else "")
+    more = len(people) - most
+    return ", ".join(f"<@{u}>" for u in people[:most]) + (f" and {more} more" if more > 0 else "")
 
 
 def opening(drop: dict) -> str:
@@ -140,10 +140,14 @@ class Drops(commands.Cog):
         if message.channel not in [lookup.channel(message.guild, name) for name in CHANNELS]:
             return
         if self.is_time(message.author.id, await self.golden()) and await self.bot.db.get("lockdown") is None:
+            boss = self.bot.get_cog("Bosses")
             try:
-                await self.post(message.channel)
+                if boss and await boss.due():  # once a day it's a boss instead
+                    await boss.arrive(message.channel)
+                else:
+                    await self.post(message.channel)
             except discord.HTTPException as e:
-                log.warning("No drop in #%s: %s", message.channel, e)
+                log.warning("Nothing dropped in #%s: %s", message.channel, e)
 
     # --- the drop ---
     async def post(self, channel, kind: str | None = None, by: int | None = None, coins: int = 0) -> bool:

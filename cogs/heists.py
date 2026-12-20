@@ -1,12 +1,14 @@
 """Heists: up to eight people bet the same and break into the bank. Everyone picks a wire, a place to hide,
 and in the vault when to run. Each result is saved before it's shown, and what someone has in the heist is kept in
 the database, so a restart or an error in the middle pays it back. Drawing takes a while on a small host, so the next
-picture is drawn while people are still joining or watching an animation. Only what comes of a choice has to wait for it."""
+picture is drawn while people are watching an animation. Only what comes of a choice has to wait for it.
+Hot potato uses the same lobby, bets and paying back."""
 import asyncio
 import io
 import logging
 import random
 import time
+from contextlib import asynccontextmanager
 from functools import partial
 from typing import Callable, NamedTuple
 
@@ -24,7 +26,7 @@ JOIN, THINK = 60, 25  # seconds to join, and for each choice
 # However far someone goes, about 75 to 90% of the bets comes back, so it can't be farmed.
 LOOT = (1.6, 2, 2.8, 4.5, 8)  # times the bet
 POLICE = (20, 30, 40, 50)  # percent
-BROKE_OFF = {"content": "**The heist broke off.** Whoever was still in it got their coins back.", "attachments": [], "view": None}
+BROKE_OFF = {"content": "**The game broke off.** Every bet that was still in play was paid back.", "attachments": [], "view": None}
 
 
 class Danger(NamedTuple):
@@ -65,6 +67,31 @@ def tag(people: list[discord.Member]) -> str:
     return ", ".join(p.mention for p in people)
 
 
+async def film(show, **what) -> bool:
+    """Show an animation. What happens in it is saved already, so if the connection drops the game goes on without it."""
+    try:
+        await show(**what)
+        return True
+    except discord.NotFound:
+        raise
+    except (discord.HTTPException, aiohttp.ClientError) as e:
+        log.warning("Animation not shown: %s", e)
+        return False
+
+
+async def call_off(bot, key: str, what: dict) -> None:
+    """The bot stopped in the middle of a game. Say so on the post, which is saved under this key. If it was over already,
+    how it went is saved with it."""
+    if not (post := await bot.db.get(key)):
+        return
+    await bot.db.run("DELETE FROM settings WHERE key = ?", key)
+    if channel := bot.get_channel(post[0]):
+        try:
+            await channel.get_partial_message(post[1]).edit(**what | {"content": text for text in post[2:]})
+        except discord.HTTPException as e:
+            log.info("Old game not updated: %s", e)
+
+
 class Buttons(discord.ui.View):
     """Counts its own time, because Discord's starts over with every press."""
 
@@ -86,9 +113,9 @@ class Buttons(discord.ui.View):
         """Show what a press changed, all in one go, because people wait for every trip to Discord.
         When many press at once only the newest is shown. The last one also takes the buttons away."""
         free = self.newest is None and not self.editing.locked()  # the lock alone is open for a moment while others still wait
-        self.newest = interaction
         if not free:  # Discord only waits three seconds for an answer
             await interaction.response.defer()
+        self.newest = interaction  # only now, or in a big crowd there's always a newer one that isn't ready either
         edit = interaction.response.edit_message if free else interaction.edit_original_response
         async with self.editing:
             if last:
@@ -112,22 +139,27 @@ class Buttons(discord.ui.View):
 
 
 class Lobby(Buttons):
+    least = 1  # people it takes
+
     def __init__(self, heists, host: discord.Member, bet: int):
         super().__init__(JOIN)
         self.heists, self.host, self.bet = heists, host, bet
         self.crew, self.faces = [host], {}
+
+    def says(self) -> str:
+        return (f"{self.host.mention} is planning a heist. It costs **{self.bet:,}** {config.COIN} to join and can pay "
+                f"up to {LOOT[-1]} times that.")
+
+    def picture(self, faces: list[bytes]) -> partial:
+        return partial(heist_art.lobby, faces, self.bet)
 
     async def page(self) -> dict:
         crew = list(self.crew)  # it can change meanwhile, and then the next picture is right
         for member in crew:
             if member.id not in self.faces:
                 self.faces[member.id] = await self.heists.bot.get_cog("Economy").photo(member)
-        picture = await drawing.draw(partial(heist_art.lobby, [self.faces[m.id] for m in crew], self.bet))
-        return {
-            "content": f"{self.host.mention} is planning a heist. It costs **{self.bet:,}** {config.COIN} to join and can pay "
-                       f"up to {LOOT[-1]} times that. Starts <t:{int(self.ends)}:R>.\nIn: {tag(crew)}",
-            "attachments": still(picture),
-        }
+        picture = await drawing.draw(self.picture([self.faces[m.id] for m in crew]))
+        return {"content": f"{self.says()} Starts <t:{int(self.ends)}:R>.\nIn: {tag(crew)}", "attachments": still(picture)}
 
     async def redraw(self, interaction: discord.Interaction) -> None:
         """When many join at once only the newest picture is drawn."""
@@ -147,7 +179,7 @@ class Lobby(Buttons):
         if (await interaction.client.db.user(member.id))["coins"] < self.bet:
             return await say(await short(interaction.client.db, member.id))
         if self.done.is_set() or len(self.crew) >= CREW or member in self.crew:
-            return await say("Too late, they're leaving without you.")
+            return await say("Too late, it's starting without you.")
         self.crew.append(member)
         await self.redraw(interaction)
         if len(self.crew) == CREW:
@@ -157,6 +189,8 @@ class Lobby(Buttons):
     async def start(self, interaction: discord.Interaction, _):
         if interaction.user != self.host:
             return await interaction.response.send_message(f"Only {self.host.mention} can start it early.", ephemeral=True)
+        if len(self.crew) < self.least:
+            return await interaction.response.send_message("Nobody else is in yet.", ephemeral=True)
         if self.done.is_set():
             return await interaction.response.defer()
         self.done.set()
@@ -217,19 +251,9 @@ class Heists(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        """Tell the people whose heist stopped with the bot."""
-        post = await self.bot.db.get("heist")
-        if not post or self.channel:
-            return
-        await self.forget()
-        if channel := self.bot.get_channel(post[0]):
-            try:
-                await channel.get_partial_message(post[1]).edit(**BROKE_OFF)
-            except discord.HTTPException as e:
-                log.info("Old heist not updated: %s", e)
-
-    async def forget(self) -> None:
-        await self.bot.db.run("DELETE FROM settings WHERE key = 'heist'")
+        """Tell the people whose game stopped with the bot."""
+        if not self.channel:
+            await call_off(self.bot, "heist", BROKE_OFF)
 
     def ahead(self) -> list:
         return [heist_art.wires, heist_art.spots]
@@ -240,23 +264,17 @@ class Heists(commands.Cog):
         await choice.decided()
         return choice
 
-    async def film(self, show, choice: Choice, moving) -> tuple[bytes, float]:
+    async def outcome(self, show, choice: Choice, moving) -> tuple[bytes, float]:
         """Draw what comes of it while the buttons are being taken away."""
-        film = asyncio.ensure_future(drawing.draw(moving))
+        drawn = asyncio.ensure_future(drawing.draw(moving))
         await choice.close(show, content=choice.words(True))
-        return await film
+        return await drawn
 
-    async def play(self, show, film: tuple[bytes, float], then):
+    async def play(self, show, moving: tuple[bytes, float], then):
         """Show an animation, and draw what comes after it meanwhile."""
-        gif, seconds = film
-        try:
-            await show(attachments=[discord.File(io.BytesIO(gif), "heist.gif")])
-        except discord.NotFound:
-            raise
-        except (discord.HTTPException, aiohttp.ClientError) as e:  # what happens is saved, so go on without it
-            log.warning("Animation not shown: %s", e)
-            seconds = 0
-        _, after = await asyncio.gather(asyncio.sleep(seconds), drawing.draw(then))
+        gif, seconds = moving
+        seen = await film(show, attachments=[discord.File(io.BytesIO(gif), "heist.gif")])
+        _, after = await asyncio.gather(asyncio.sleep(seconds if seen else 0), drawing.draw(then))
         return after
 
     async def danger(self, show, crew: list, faces: dict, danger: Danger, picture: bytes, before: str = "") -> tuple[list, str, tuple]:
@@ -266,19 +284,19 @@ class Heists(commands.Cog):
         wrong = random.choice(list(danger.choices))  # only now, so it can't be found out
         caught = [m for m, pick in zip(crew, picks) if pick == wrong]
         line = f"{who(caught)} {danger.bad}" if caught else danger.fine.format(danger.choices[wrong][1].lower())
-        film = await self.film(show, choice, partial(danger.moving, [faces[m.id] for m in crew], picks, wrong, line))
+        moving = await self.outcome(show, choice, partial(danger.moving, [faces[m.id] for m in crew], picks, wrong, line))
         await self.bot.db.lose_stakes([m.id for m in caught])  # if the post is gone, nobody got this far
-        return [m for m in crew if m not in caught], f"{tag(caught)} {danger.bad}.\n" if caught else "", film
+        return [m for m in crew if m not in caught], f"{tag(caught)} {danger.bad}.\n" if caught else "", moving
 
-    async def vault(self, show, crew: list, faces: dict, bet: int, before: str, film: tuple) -> tuple[dict[int, int], tuple]:
-        """Grab more or run, again and again. `film` is how they got in. Returns what everyone got out with, and the last animation."""
+    async def vault(self, show, crew: list, faces: dict, bet: int, before: str, moving: tuple) -> tuple[dict[int, int], tuple]:
+        """Grab more or run, again and again. `moving` is how they got in. Returns what everyone got out with, and the last animation."""
         db, out = self.bot.db, {}
         await db.raise_stakes(loot(bet, 0))
         for level, police in enumerate(POLICE):
             if not crew:
                 break
             now, more = loot(bet, level), loot(bet, level + 1)
-            picture = await self.play(show, film, partial(heist_art.vault, [faces[m.id] for m in crew], now, police))
+            picture = await self.play(show, moving, partial(heist_art.vault, [faces[m.id] for m in crew], now, police))
             choice = await self.ask(
                 show, crew, f"{before}**You're in the vault!** You have **{now:,}** {config.COIN}{' each' if len(crew) > 1 else ''}. "
                 f"Grab more to get **{more:,}**, but there's a {police}% chance the police come and you lose it all. Too slow and you run.",
@@ -288,7 +306,7 @@ class Heists(commands.Cog):
             ran, left = [m for m, s in zip(crew, stays) if not s], [m for m, s in zip(crew, stays) if s]
             busted = bool(left) and random.randrange(100) < police
             line = f"The police got {who(left)}" if busted else "The vault is empty!" if level + 1 == len(POLICE) else "Nobody heard a thing"
-            film = await self.film(show, choice, partial(heist_art.grab, [faces[m.id] for m in crew], stays, now, more, busted, line))
+            moving = await self.outcome(show, choice, partial(heist_art.grab, [faces[m.id] for m in crew], stays, now, more, busted, line))
             await db.pay_stakes([m.id for m in ran])
             out |= {m.id: now for m in ran}
             if busted:
@@ -298,73 +316,96 @@ class Heists(commands.Cog):
             before = f"{tag(ran)} ran with **{now:,}** {config.COIN}{' each' if len(ran) > 1 else ''}.\n" if ran else ""
             crew = [] if busted else left
         await db.pay_stakes([m.id for m in crew])  # they took everything there was
-        return out | {m.id: loot(bet, len(POLICE)) for m in crew}, film
+        return out | {m.id: loot(bet, len(POLICE)) for m in crew}, moving
 
-    async def rob(self, host: discord.Member, bet: int, show) -> None:
-        lobby = Lobby(self, host, bet)
+    async def gather(self, lobby: Lobby, show) -> tuple[list[discord.Member], dict[int, bytes], str]:
+        """Wait for people to join and take their bets. Returns who's in, their faces, and who couldn't pay. Nobody if it's off."""
+        async def off(why: str) -> tuple:
+            await show(content=why, attachments=[], view=None)
+            return [], {}, ""
         post = await show(**await lobby.page(), view=lobby)
         await self.bot.db.set("heist", [post.channel.id, post.id])  # so a restart can say it's off
-        picture = asyncio.ensure_future(drawing.draw(heist_art.wires))
         await lobby.decided()
         await lobby.close(show)  # someone who joined just now may still be getting drawn, so this waits for that
         crew, faces = list(lobby.crew), lobby.faces
         if not crew:
-            return await show(content=f"{host.mention} called it off.", attachments=[], view=None)
-        paid = await self.bot.db.stake([m.id for m in crew], bet)
+            return await off(f"{lobby.host.mention} called it off.")
+        if len(crew) < lobby.least:
+            return await off("Nobody else joined, so it's off. Nobody paid anything.")
+        paid = await self.bot.db.stake([m.id for m in crew], lobby.bet)
         broke, crew = [m for m in crew if m.id not in paid], [m for m in crew if m.id in paid]
         for member in crew:
             if member.id not in faces:
                 faces[member.id] = await self.bot.get_cog("Economy").photo(member)
         note = f"{tag(broke)} couldn't cover the bet.\n" if broke else ""
+        if len(crew) < lobby.least:
+            await self.bot.db.pay_stakes()
+            return await off(f"{note}That's not enough people, so it's off.")
+        return crew, faces, note
+
+    @asynccontextmanager
+    async def ending(self, show, over: str):
+        """For showing how it went. Everyone has their coins already, so what they read has to be right, also without a picture."""
+        self.end = {"content": over, "attachments": [], "view": None}
+        await self.bot.db.set("heist", [*await self.bot.db.get("heist"), over])  # for if the bot restarts right now
+        try:
+            yield
+        except discord.NotFound:
+            raise
+        except Exception:
+            log.warning("End of the game not shown", exc_info=True)
+            await show(**self.end)
+
+    async def rob(self, host: discord.Member, bet: int, show) -> None:
+        crew, faces, note = await self.gather(Lobby(self, host, bet), show)
         if not crew:
-            return await show(content=f"{note}The heist is off.", attachments=[], view=None)
+            return
         out = {}
-        left, note, film = await self.danger(show, crew, faces, WIRES, await picture, note)
+        left, note, moving = await self.danger(show, crew, faces, WIRES, await drawing.draw(heist_art.wires), note)
         if left:
-            picture = await self.play(show, film, heist_art.spots)
-            left, note, film = await self.danger(show, left, faces, PLACES, picture, note)
+            picture = await self.play(show, moving, heist_art.spots)
+            left, note, moving = await self.danger(show, left, faces, PLACES, picture, note)
         if left:
-            out, film = await self.vault(show, left, faces, bet, note, film)
+            out, moving = await self.vault(show, left, faces, bet, note, moving)
         won = [out.get(m.id, 0) for m in crew]
         lines = [f"{m.mention} got away with **{w:,}** {config.COIN}" if w else f"{m.mention} got caught and lost **{bet:,}**" for m, w in zip(crew, won)]
         over = "\n".join(["**The heist is over.**", *lines])
-        self.end = {"content": over, "attachments": [], "view": None}
-        try:
+        async with self.ending(show, over):
             if away := [faces[m.id] for m in crew if m.id in out]:
-                film = await self.play(show, film, partial(heist_art.drive, away))
-            picture = await self.play(show, film, partial(heist_art.getaway, [faces[m.id] for m in crew], won, bet))
+                moving = await self.play(show, moving, partial(heist_art.drive, away))
+            picture = await self.play(show, moving, partial(heist_art.getaway, [faces[m.id] for m in crew], won, bet))
             await show(content=over, attachments=still(picture), view=None)
-        except discord.NotFound:
-            raise
-        except Exception:  # everyone has their coins already, so what they read has to be right
-            log.warning("End of the heist not shown", exc_info=True)
-            await show(**self.end)
 
-    @commands.hybrid_command()
-    async def heist(self, ctx, bet: commands.Range[int, 100, 10_000]):
-        """Rob the bank with up to 7 others. Everyone bets the same and picks for themselves."""
+    async def run(self, ctx, bet: int, play) -> None:
+        """A game that everyone bets on. `play` gets the host, the bet, and a way to show things. Only one at a time."""
         if self.channel:
-            raise commands.BadArgument(f"There's already a heist going on in {self.channel.mention}. Join it if it hasn't started yet, or wait until it's over.")
+            raise commands.BadArgument(f"There's already a game going on in {self.channel.mention}. Join it if it hasn't started yet, or wait until it's over.")
         self.channel, self.end, show = ctx.channel, BROKE_OFF, stage(ctx.send)
         try:
             if (await self.bot.db.user(ctx.author.id))["coins"] < bet:
                 raise commands.BadArgument(await short(self.bot.db, ctx.author.id))
             await ctx.defer()
             try:
-                await self.rob(ctx.author, bet, show)
+                await play(ctx.author, bet, show)
             except discord.NotFound:  # a mod deleted the post
-                raise commands.BadArgument("The heist was deleted, so whoever was still in it got their coins back.")
+                over = self.end is not BROKE_OFF  # then everyone has what they won
+                raise commands.BadArgument(self.end["content"] if over else "The post was deleted, so every bet that was still in play was paid back.")
             except Exception:
                 await self.bot.db.pay_stakes()
                 try:
                     await show(**self.end)
                 except (discord.HTTPException, aiohttp.ClientError) as e:
-                    log.warning("Broken off heist not updated: %s", e)
+                    log.warning("Broken off game not updated: %s", e)
                 raise
         finally:
             self.channel = None
             await self.bot.db.pay_stakes()  # nothing, unless it broke off halfway
-            await self.forget()
+            await self.bot.db.run("DELETE FROM settings WHERE key = 'heist'")
+
+    @commands.hybrid_command()
+    async def heist(self, ctx, bet: commands.Range[int, 100, 10_000]):
+        """Rob the bank with up to 7 others. Everyone bets the same and picks for themselves."""
+        await self.run(ctx, bet, self.rob)
 
 
 async def setup(bot):

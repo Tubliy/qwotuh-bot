@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS perks (  -- bought in the shop. until is empty for wh
     until REAL,
     PRIMARY KEY (user_id, kind)
 );
-CREATE TABLE IF NOT EXISTS stakes (  -- what everyone in the heist has in it right now. Paid back if the bot stops halfway
+CREATE TABLE IF NOT EXISTS stakes (  -- what everyone in a heist or hot potato has in it right now. Paid back if the bot stops halfway
     user_id INTEGER PRIMARY KEY,
     coins INTEGER NOT NULL
 );
@@ -383,6 +383,11 @@ class Database:
         """Take coins, if there are enough. One statement, so no double spend."""
         return (await self.run(TAKE, amount, user_id, amount)).rowcount == 1
 
+    async def pay(self, coins: dict[int, int]) -> None:
+        """Coins for several people, all of them or none."""
+        async with self.writing():
+            await self.conn.executemany(EARN, list(coins.items()))
+
     async def styles(self, user_id: int) -> dict[str, bool]:
         """The card styles someone has, and if it's the one they use."""
         rows = await self.all("SELECT kind, role_id FROM perks WHERE user_id = ? AND kind LIKE 'style:%'", user_id)
@@ -414,7 +419,7 @@ class Database:
             await self.conn.executemany(EARN, [(user_id, share) for user_id in people])
             return share
 
-    # --- heists: one at a time, so every stake belongs to the same one ---
+    # --- heists and hot potato: one at a time, so every stake belongs to the same game ---
     async def stake(self, user_ids: list[int], bet: int) -> list[int]:
         """Put everyone's bet aside. Returns who could pay."""
         async with self.writing():
@@ -441,6 +446,14 @@ class Database:
             for which, args in [("", ())] if user_ids is None else [(" AND user_id = ?", (u,)) for u in user_ids]:
                 await self.conn.execute(PAY_STAKES + which, args)
                 await self.conn.execute("DELETE FROM stakes WHERE 1" + which, args)
+
+    async def win_stakes(self, user_id: int) -> int:
+        """One person gets everything that's set aside. Returns how much that was."""
+        async with self.writing():
+            won = (await self.one("SELECT COALESCE(SUM(coins), 0) c FROM stakes"))["c"]
+            await self.conn.execute("DELETE FROM stakes")
+            await self.conn.execute(EARN, (user_id, won))
+            return won
 
     # --- the lottery ---
     async def buy_tickets(self, user_id: int, count: int, price: int, most: int) -> tuple[int, int]:
