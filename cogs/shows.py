@@ -37,7 +37,7 @@ class Shows(commands.Cog):
     async def put_on(self, channel, member: discord.Member, price: int, says: str, ping: list[discord.Member], play):
         """Paid once the first post is up. The rest is for after that, so the next one in the shop doesn't wait for it."""
         show = stage(partial(channel.send, allowed_mentions=discord.AllowedMentions(users=ping)))
-        async with self.bot.get_cog("Shop").paying(member.id, price) as gifted:
+        async with self.bot.get_cog("Shop").paying(member.id, price):
             await show(content=says)
 
         async def rest():
@@ -45,7 +45,7 @@ class Shows(commands.Cog):
                 await play(show, says)
             except Exception:  # whatever it was, they didn't get what they paid for
                 log.warning("Show not finished", exc_info=True)
-                await self.bot.db.earn(member.id, coins=price - gifted, gifted=gifted)
+                await self.bot.db.earn(member.id, coins=price)
                 with suppress(*LOST):
                     await show(content=f"That didn't work, so {lookup.name(member)} got the coins back.", attachments=[], view=None)
         return rest

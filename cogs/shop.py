@@ -68,7 +68,6 @@ SHELF = {  # six to a page
     "you": ["color", "emoji", "style", "role", "boost", "save"], "fun": ["party", "rain", "pie", "box", "fireworks", "hype"],
     "stream": [k for k, i in ITEMS.items() if i.ask],
 }
-EARNED = ("box", "rain")  # not for gift coins: those can't be gambled or given to others
 # Until qwotuh picks what he wants to do on stream, those are off. /shopitem switches each one on.
 OFF_AT_FIRST = SHELF["stream"]
 
@@ -412,12 +411,10 @@ class Shop(commands.Cog):
         if key == "prestige" and rank > 10:
             raise commands.BadArgument("You have every rank.")
         name, price = (prestige_name(rank), PRESTIGE_PRICE * rank) if key == "prestige" else ITEMS[key][:2]
-        earned = key in EARNED
-        have = (await self.bot.db.user(member.id))["coins" if earned else "total"]
+        have = await self.bot.db.coins(member.id)
         # Anyone can try the styles on. Switching a color off, or on again, is free.
         if have < price and key != "style" and not (key == "color" and await self.perk(member.id, "color")):
-            raise commands.BadArgument(
-                f"{name} costs {price:,} and you have {have:,}{' earned coins. Gift coins do not work for this one' if earned else ''}.")
+            raise commands.BadArgument(f"{name} costs {price:,} and you have {have:,}.")
         if form := self.form(key):
             return await interaction.response.send_modal(form)
         await interaction.response.defer()
@@ -510,14 +507,13 @@ class Shop(commands.Cog):
 
     @asynccontextmanager
     async def paying(self, user_id: int, price: int):
-        """Takes the coins, and gives the same kind back if what they were for doesn't work out."""
-        gifted = await self.bot.db.pay(user_id, price)
-        if gifted is None:
+        """Takes the coins, and gives them back if what they were for doesn't work out."""
+        if price and not await self.bot.db.spend(user_id, price):
             raise commands.BadArgument(f"That costs {price:,} and you have {await self.bot.db.coins(user_id):,}.")
         try:
-            yield gifted
+            yield
         except BaseException:
-            await self.bot.db.earn(user_id, coins=price - gifted, gifted=gifted)
+            await self.bot.db.earn(user_id, coins=price)
             raise
 
     async def buy_prestige(self, member: discord.Member, rank: int) -> str:
@@ -764,11 +760,11 @@ class Shop(commands.Cog):
         embed = discord.Embed(
             title="Emoji to check" if key == "emoji" else f"{item.name}, for the stream", description=shown(text), color=config.AMBER)
         embed.set_author(name=member.display_name, icon_url=member.display_avatar.url)
-        async with self.paying(member.id, item.price) as gifted:
+        async with self.paying(member.id, item.price):
             post = await channel.send(
                 f"<@{config.STREAMER_ID}>, from {member.mention}" if live else member.mention, embed=embed, silent=not live,
                 view=OrderButtons("Add it" if key == "emoji" else "Done"), **({"file": file} if file else {}))
-            await db.run("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)", post.id, member.id, key, text, item.price, gifted)
+            await db.run("INSERT INTO orders VALUES (?, ?, ?, ?, ?, ?)", post.id, member.id, key, text, item.price, 0)
         if key == "emoji":
             return "A mod checks it first. I'll message you when it's in the server, and you get your coins back if it isn't okay."
         when = "He's live, so I told him right away." if live else "He gets it when he goes live next."
@@ -794,7 +790,7 @@ class Shop(commands.Cog):
             return None
         text = f"{ITEMS[row['item']].name}: done. Thanks for being part of the stream!"
         if refund:
-            await self.bot.db.earn(row["user_id"], coins=row["price"] - row["gifted"], gifted=row["gifted"])
+            await self.bot.db.earn(row["user_id"], coins=row["price"])
             text = f"{ITEMS[row['item']].name} didn't happen, so you got your {row['price']:,} Q Coins back."
         elif row["item"] == "emoji" and post:
             try:

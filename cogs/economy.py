@@ -11,7 +11,7 @@ import discord
 from discord import app_commands, ui
 from discord.ext import commands
 
-from cogs.games import NOT_ENOUGH, stage
+from cogs.games import short, stage
 from cogs.shop import theirs
 from core import board_art, cards, config, drawing, lookup, stash_art, streak_art, wheel_art
 from core.answer import LOST, Press
@@ -106,21 +106,19 @@ class Economy(commands.Cog):
         """See a Q Coin balance, and what it's kept in."""
         await ctx.defer()
         member = member or ctx.author
-        data = await self.bot.db.user(member.id)
-        total, [photo] = data["total"], await self.photos([member])
+        total, [photo] = await self.bot.db.coins(member.id), await self.photos([member])
         if not total:
             line = "Chat, use /daily or grab a drop to fill it"
         else:
             place = next((i for i, (m, _) in enumerate(await self.ranking(ctx.guild, "coins"), 1) if m.id == member.id), None)
             line = f"#{place:,} on the leaderboard" if place else "Spend them in the /shop"
-        gifts = f". {data['gifted']:,} of them came from TikTok gifts, and those are for the shop only." if data["gifted"] else ""
         what = photo, cards.printable(member.display_name, member.name), total, line
         await self.bot.get_cog("Games").reveal(
-            stage(ctx.send), partial(stash_art.count, *what), partial(stash_art.counted, *what), f"**{total:,}** {config.COIN}{gifts}")
+            stage(ctx.send), partial(stash_art.count, *what), partial(stash_art.counted, *what), f"**{total:,}** {config.COIN}")
 
     async def ranking(self, guild: discord.Guild, by: str) -> list[tuple[discord.Member, int]]:
         """Best first. Admins aren't in it, because they can give themselves coins with /qset."""
-        column = "xp" if by == "xp" else "coins + gifted"
+        column = "xp" if by == "xp" else "coins"
         rows = await self.bot.db.all(f"SELECT user_id, {column} v FROM users WHERE {column} > 0 ORDER BY v DESC, user_id")
         return [(member, row["v"]) for row in rows
                 if (member := guild.get_member(row["user_id"])) and not member.guild_permissions.administrator]
@@ -176,7 +174,7 @@ class Economy(commands.Cog):
         have, need = xp - xp_for(level), xp_for(level + 1) - xp_for(level)
         avatar, days = await self.photo(member), (await self.bot.get_cog("Streaks").of(member.id))["days"]
         picture = await drawing.draw(lambda: cards.rank(
-            avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["total"],
+            avatar, cards.printable(member.display_name, member.name), level, have, need, place, data["coins"],
             (streak_art.small(days, 68), f"{days:,}") if days else None, style,
         ))
         return discord.File(picture, "rank.png")
@@ -203,7 +201,7 @@ class Economy(commands.Cog):
         if member.bot or member == ctx.author:
             raise commands.BadArgument("Pick another member.")
         if not await self.bot.db.spend(ctx.author.id, amount):
-            raise commands.BadArgument(NOT_ENOUGH)
+            raise commands.BadArgument(await short(self.bot.db, ctx.author.id))
         await self.bot.db.earn(member.id, coins=amount)
         await ctx.send(f"{ctx.author.mention} sent **{amount:,}** {config.COIN} to {member.mention}")
 
@@ -221,9 +219,7 @@ class Economy(commands.Cog):
     async def qset(self, ctx, member: discord.Member, amount: commands.Range[int, 0]):
         """Set someone's balance."""
         await self.bot.db.run(
-            "INSERT INTO users (user_id, coins) VALUES (?1, ?2) ON CONFLICT(user_id) DO UPDATE "
-            "SET coins = MAX(0, ?2 - gifted), gifted = MIN(gifted, ?2)", member.id, amount,
-        )
+            "INSERT INTO users (user_id, coins) VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE SET coins = excluded.coins", member.id, amount)
         await ctx.send(f"{member.mention} now has **{amount:,}** {config.COIN}")
 
     @commands.hybrid_command()

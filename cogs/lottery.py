@@ -8,7 +8,7 @@ from functools import partial
 import discord
 from discord.ext import commands, tasks
 
-from cogs.games import NOT_ENOUGH, stage
+from cogs.games import short, stage
 from core import cards, config, drawing, lookup, lottery_art
 from core.answer import LOST, Press
 
@@ -111,7 +111,7 @@ class Lottery(commands.Cog):
             return await press.say(f"You have all {MOST} tickets already. The draw is <t:{draw}:R>.")
         else:
             count = min(count, MOST - have)
-            return await press.say(f"{many(count)} cost{'s' if count == 1 else ''} {count * PRICE:,}. {NOT_ENOUGH}")
+            return await press.say(await short(db, user.id, f"{many(count)} cost{'s' if count == 1 else ''} {count * PRICE:,}."))
         post = press.interaction.message
         if post.attachments and post.attachments[0].filename == PICTURE:
             await self.refresh(post)

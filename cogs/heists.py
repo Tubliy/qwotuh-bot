@@ -14,7 +14,7 @@ import aiohttp
 import discord
 from discord.ext import commands
 
-from cogs.games import NOT_ENOUGH, stage
+from cogs.games import short, stage
 from core import cards, config, drawing, heist_art
 
 log = logging.getLogger("heists")
@@ -145,7 +145,7 @@ class Lobby(Buttons):
         if member in self.crew:
             return await say("You're already in.")
         if (await interaction.client.db.user(member.id))["coins"] < self.bet:
-            return await say(NOT_ENOUGH)
+            return await say(await short(interaction.client.db, member.id))
         if self.done.is_set() or len(self.crew) >= CREW or member in self.crew:
             return await say("Too late, they're leaving without you.")
         self.crew.append(member)
@@ -348,7 +348,7 @@ class Heists(commands.Cog):
         self.channel, self.end, show = ctx.channel, BROKE_OFF, stage(ctx.send)
         try:
             if (await self.bot.db.user(ctx.author.id))["coins"] < bet:
-                raise commands.BadArgument(NOT_ENOUGH)
+                raise commands.BadArgument(await short(self.bot.db, ctx.author.id))
             await ctx.defer()
             try:
                 await self.rob(ctx.author, bet, show)

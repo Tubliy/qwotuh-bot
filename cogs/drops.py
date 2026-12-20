@@ -13,7 +13,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.games import NOT_ENOUGH
+from cogs.games import short
 from cogs.moderation import Moderation
 from core import cards, config, drawing, game_art, lookup
 from core.answer import LOST, Press
@@ -165,7 +165,7 @@ class Drops(commands.Cog):
             )
             try:
                 if not await self.bot.db.put_drop({**drop, "message": message.id, "channel": channel.id}):
-                    raise commands.BadArgument(NOT_ENOUGH)
+                    raise commands.BadArgument(await short(self.bot.db, by))
             except Exception:
                 await message.delete()  # its button could never work
                 raise

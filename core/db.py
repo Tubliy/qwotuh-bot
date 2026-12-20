@@ -18,17 +18,17 @@ from core import config, streaks
 
 log = logging.getLogger("db")
 
-# users.coins is earned in Discord. users.gifted comes from TikTok gifts, which cost real
-# money, so it can be spent in the shop but never gambled or handed to someone else.
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY,
     coins INTEGER NOT NULL DEFAULT 0,
-    gifted INTEGER NOT NULL DEFAULT 0,
+    gifted INTEGER NOT NULL DEFAULT 0,  -- always 0 now, see below
     diamonds INTEGER NOT NULL DEFAULT 0,
     xp INTEGER NOT NULL DEFAULT 0,
     last_daily REAL NOT NULL DEFAULT 0
 );
+-- Coins from TikTok gifts used to be for the shop only, so they were counted apart. Old backups still have them there.
+UPDATE users SET coins = coins + gifted, gifted = 0 WHERE gifted;
 CREATE TABLE IF NOT EXISTS tiktoks (  -- someone can have more than one
     tiktok_id TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
@@ -151,7 +151,7 @@ CREATE TABLE IF NOT EXISTS orders (  -- paid for, and waiting for qwotuh or a mo
     item TEXT NOT NULL,
     text TEXT NOT NULL,
     price INTEGER NOT NULL,
-    gifted INTEGER NOT NULL  -- how much of the price was gift coins, so a refund gives back the same kind
+    gifted INTEGER NOT NULL  -- not used anymore
 );
 """
 PAY_STAKES = (  # back to their owners
@@ -368,34 +368,20 @@ class Database:
     # --- coins and xp ---
     async def user(self, user_id: int) -> dict:
         row = await self.one("SELECT * FROM users WHERE user_id = ?", user_id)
-        data = dict(row) if row else {"coins": 0, "gifted": 0, "diamonds": 0, "xp": 0, "last_daily": 0}
-        data["total"] = data["coins"] + data["gifted"]
-        return data
+        return dict(row) if row else {"coins": 0, "diamonds": 0, "xp": 0, "last_daily": 0}
 
     async def coins(self, user_id: int) -> int:
-        return (await self.user(user_id))["total"]
+        return (await self.user(user_id))["coins"]
 
-    async def earn(self, user_id: int, coins: int = 0, xp: int = 0, gifted: int = 0) -> None:
+    async def earn(self, user_id: int, coins: int = 0, xp: int = 0) -> None:
         await self.run(
-            "INSERT INTO users (user_id, coins, xp, gifted) VALUES (?, ?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
-            "SET coins = coins + excluded.coins, xp = xp + excluded.xp, gifted = gifted + excluded.gifted",
-            user_id, coins, xp, gifted,
+            "INSERT INTO users (user_id, coins, xp) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
+            "SET coins = coins + excluded.coins, xp = xp + excluded.xp", user_id, coins, xp,
         )
 
     async def spend(self, user_id: int, amount: int) -> bool:
-        """Take earned coins, if there are enough. One statement, so no double spend."""
+        """Take coins, if there are enough. One statement, so no double spend."""
         return (await self.run(TAKE, amount, user_id, amount)).rowcount == 1
-
-    async def pay(self, user_id: int, price: int) -> int | None:
-        """Take the price for something in the shop, gift coins first. Returns how many of those it took, None if it's too much."""
-        async with self.writing():
-            have = await self.user(user_id)
-            if have["total"] < price:
-                return None
-            gifted = min(have["gifted"], price)
-            await self.conn.execute(
-                "UPDATE users SET coins = coins - ?, gifted = gifted - ? WHERE user_id = ?", (price - gifted, gifted, user_id))
-            return gifted
 
     async def styles(self, user_id: int) -> dict[str, bool]:
         """The card styles someone has, and if it's the one they use."""
@@ -620,8 +606,8 @@ class Database:
                 "UPDATE gifts SET paid_to = ? WHERE tiktok_id = ? AND paid_to IS NULL", (user_id, tiktok_id)
             )
             await self.conn.execute(
-                "INSERT INTO users (user_id, gifted, diamonds) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
-                "SET gifted = gifted + excluded.gifted, diamonds = diamonds + excluded.diamonds",
+                "INSERT INTO users (user_id, coins, diamonds) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE "
+                "SET coins = coins + excluded.coins, diamonds = diamonds + excluded.diamonds",
                 (user_id, row["d"] * config.COINS_PER_DIAMOND, row["d"]),
             )
             return row["d"]

@@ -10,7 +10,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 
-from cogs.games import NOT_ENOUGH, REAL, WINS, stage
+from cogs.games import REAL, WINS, short, stage
 from cogs.shop import shown
 from core import bounty_art, cards, config, drawing, lookup
 from core.answer import LOST
@@ -60,7 +60,7 @@ class Bounties(commands.Cog):
         await ctx.defer()
         total = await self.bot.db.add_bounty(member.id, ctx.author.id, amount, time.time() + DAYS * 86400)
         if not total:
-            raise commands.BadArgument(NOT_ENOUGH)
+            raise commands.BadArgument(await short(self.bot.db, ctx.author.id))
         [photo] = await self.bot.get_cog("Economy").photos([member])
         what = photo, cards.printable(member.display_name, member.name), crime, total
         says = f"🤠 {member.mention} is **wanted**!"

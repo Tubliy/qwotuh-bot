@@ -15,7 +15,6 @@ from core import cards, config, drawing, duel_art, game_art
 from core.answer import LOST, Press
 
 log = logging.getLogger("games")
-NOT_ENOUGH = "You don't have that many earned coins. Coins from TikTok gifts only work in the shop."
 SLOTS = game_art.SLOTS
 BOX_PRICE = 5_000
 WINS = 3  # different people that someone with a bounty on their head has to beat to get those coins themselves
@@ -34,6 +33,11 @@ def slot_payout(reels: list[str]) -> int:
 
 def box_odds() -> str:
     return ", ".join(f"{times / 10:g}% {'double XP for a day' if prize == BOOST else f'{prize:,}'}" for prize, times in BOX.items())
+
+
+async def short(db, user_id: int, why: str = "That's too much.") -> str:
+    """For someone who can't pay."""
+    return f"{why} You have **{await db.coins(user_id):,}** {config.COIN}."
 
 
 def stage(send):
@@ -199,14 +203,14 @@ class Games(commands.Cog):
 
     async def again(self, label: str, play, player: discord.Member, amount: int) -> dict:
         choices = {label: partial(play, player, amount)}
-        if (await self.bot.db.user(player.id))["coins"] >= amount * 2:
+        if await self.bot.db.coins(player.id) >= amount * 2:
             choices["Double it"] = partial(play, player, amount * 2)
         return choices
 
     async def flip(self, player: discord.Member, amount: int, show) -> None:
         db = self.bot.db
         if not await db.spend(player.id, amount):
-            raise commands.BadArgument(NOT_ENOUGH)
+            raise commands.BadArgument(await short(db, player.id))
         won = random.random() < 0.48
         if won:
             await db.earn(player.id, coins=amount * 2)
@@ -219,7 +223,7 @@ class Games(commands.Cog):
     async def spin(self, player: discord.Member, amount: int, show) -> None:
         db = self.bot.db
         if not await db.spend(player.id, amount):
-            raise commands.BadArgument(NOT_ENOUGH)
+            raise commands.BadArgument(await short(db, player.id))
         reels = random.choices(SLOTS, k=3)
         times = slot_payout(reels)
         if times:
@@ -235,11 +239,11 @@ class Games(commands.Cog):
         )
 
     async def open_box(self, player: discord.Member, show) -> None:
-        """A mystery box from the shop. Only for earned coins, because gift coins cost real money."""
+        """A mystery box from the shop."""
         db = self.bot.db
         await self.bot.get_cog("Shop").check_open("box")
         if not await db.spend(player.id, BOX_PRICE):
-            raise commands.BadArgument(f"A box costs {BOX_PRICE:,}. {NOT_ENOUGH}")
+            raise commands.BadArgument(await short(db, player.id, f"A box costs {BOX_PRICE:,}."))
         prize = random.choices(list(BOX), list(BOX.values()))[0]
         if prize == BOOST:
             await self.bot.get_cog("Shop").add_boost(player.id)

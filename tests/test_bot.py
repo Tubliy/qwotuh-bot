@@ -489,16 +489,15 @@ def test_gifts_before_linking_are_paid_on_link():
         code = await db.new_link_code(1)
         await cog.take_comment("7", "user7", f"hey link {code}")
         assert await db.linked("7") == 1
-        data = await db.user(1)
-        assert data["gifted"] == 200 * config.COINS_PER_DIAMOND and data["coins"] == 600  # gifts, watch bonus and chatting
+        assert await db.coins(1) == 200 * config.COINS_PER_DIAMOND + 600  # gifts, watch bonus and chatting
         assert [r.name for r in member.add_roles.call_args.args] == ["Supporter"]
         await cog.take_comment("7", "user7", "hello again")
-        assert (await db.user(1))["coins"] == 600  # nothing for a second message in the same minute
+        assert await db.coins(1) == 200 * config.COINS_PER_DIAMOND + 600  # nothing for a second message in the same minute
         cog.chatted.clear()
         cog.bot.get_cog("Economy").last.clear()  # a minute later
         await cog.take_comment("7", "user7", "still here")
         data = await db.user(1)
-        assert data["coins"] == 700 and 30 <= data["xp"] <= 50  # the bonus is once per stream
+        assert data["coins"] == 200 * config.COINS_PER_DIAMOND + 700 and 30 <= data["xp"] <= 50  # the bonus is once per stream
         await cog.take_comment("8", "stranger", "hi")
         assert await db.coins(8) == 0
     with_gifts(check)
@@ -537,9 +536,9 @@ def test_gifts_and_chat_from_his_fan_club_count():
             await cog.on_gift(GiftEvent().parse(wire(
                 GiftEvent, common=wire(inside(GiftEvent, "common"), msg_id=msg), gift=rose, user=fan(GiftEvent), repeat_count=5, repeat_end=end,
             )))
-        assert await db.stream_diamonds(5000) == 50 and (await db.user(1))["gifted"] == 50 * config.COINS_PER_DIAMOND
+        assert await db.stream_diamonds(5000) == 50 and await db.coins(1) == 50 * config.COINS_PER_DIAMOND
         await cog.on_comment(CommentEvent().parse(wire(CommentEvent, user=fan(CommentEvent), content="hi qwotuh")))
-        assert (await db.user(1))["coins"] == 600  # watch bonus and chatting
+        assert await db.coins(1) == 50 * config.COINS_PER_DIAMOND + 600  # watch bonus and chatting
     with_gifts(check)
 
 
@@ -617,9 +616,9 @@ def test_several_tiktoks_count_together():
             await cog.take_comment(sender, f"user{sender}", f"link {await db.new_link_code(1)}")
         assert [(t["handle"], t["d"]) for t in await db.tiktoks(1)] == [("user8", 30), ("user7", 10)]
         mine = await db.user(1)
-        assert mine["gifted"] == 40 * config.COINS_PER_DIAMOND and mine["diamonds"] == 40
+        assert mine["diamonds"] == 40
         assert [(r["who"], r["d"]) for r in await db.top_gifters()] == [(1, 40), (None, 35)]  # on their own, neither beats user9
-        assert mine["coins"] == 600  # the watch bonus and the minute of chatting are once, not once for each account
+        assert mine["coins"] == 40 * config.COINS_PER_DIAMOND + 600  # the watch bonus and the minute of chatting are once, not once for each account
         await cog.on_gift(gift(7, 100, msg=4))
         assert (await db.user(1))["diamonds"] == 140 and (await db.top_gifters())[0]["d"] == 140
 
@@ -678,15 +677,25 @@ def test_link_codes_are_single_use_and_expire():
     asyncio.run(go())
 
 
-def test_gift_coins_cannot_be_gambled_but_can_be_spent():
+def test_gift_coins_from_before_work_for_everything(tmp_path):
+    """They used to be for the shop only, in a column of their own. Nobody loses any, and nobody gets them twice."""
     async def go():
-        db = await memory_db()
-        await db.earn(1, coins=100, gifted=400)
-        assert not await db.spend(1, 101)
-        assert await db.pay(1, 450) == 400  # gift coins first
-        data = await db.user(1)
-        assert (data["gifted"], data["coins"]) == (0, 50)
-        assert await db.pay(1, 51) is None and await db.coins(1) == 50
+        db = Database(tmp_path / "bot.db")
+        await db.connect()
+        await db.conn.executemany("INSERT INTO users (user_id, coins, gifted) VALUES (?, ?, ?)", [(1, 166, 300), (2, 0, 50), (3, 70, 0)])
+        await db.conn.execute("INSERT INTO orders VALUES (9, 2, 'shoutout', 'hi', 20000, 15000)")
+        await db.conn.commit()
+        copy = (await db.backup()).read_bytes()  # from the version before
+        for again in range(2):  # every start
+            await db.close()
+            await db.connect()
+            assert [await db.coins(n) for n in (1, 2, 3)] == [466, 50, 70]
+        assert await db.spend(1, 466) and not await db.spend(1, 1)
+        await db.restore(copy)
+        assert [await db.coins(n) for n in (1, 2, 3)] == [466, 50, 70] and (await db.user(1))["gifted"] == 0
+        shop = Shop(NS(db=db, get_user=lambda _: None, get_cog=lambda _: NS(tell=AsyncMock())))
+        await shop.close_order(9, refund=True)
+        assert await db.coins(2) == 20_050  # all of the price
         await db.close()
     asyncio.run(go())
 
@@ -1261,7 +1270,7 @@ def test_streak_grows_and_pays():
         bonus = 500  # for the first message of each stream
         assert (await db.user(1))["coins"] == 10 * bonus + 22_500
         assert (await db.user(2))["coins"] == 9 * bonus + 2 * 2_500 + 5_000
-        assert (await db.user(3))["coins"] == 22_500 and (await db.user(3))["gifted"] == 10 * config.COINS_PER_DIAMOND
+        assert (await db.user(3))["coins"] == 22_500 + 10 * config.COINS_PER_DIAMOND
         said = [p.text for p in him.sent if "in a row" in p.text]
         assert len(said) == 9 and said[0] == f"🔥 **Kay** showed up to **3 streams in a row** and earned 2,500 {config.COIN}"
     with_regulars(check)
@@ -2463,15 +2472,14 @@ def test_deleted_message_leaves_the_highlights():
     asyncio.run(go())
 
 
-def test_setting_a_balance_never_leaves_a_hidden_debt():
+def test_setting_a_balance():
     async def go():
         db = await memory_db()
-        await db.earn(1, gifted=5000)
+        await db.earn(1, coins=5000)
         cog = Economy(NS(db=db))
         for amount in (0, 300, 9000):
             await cog.qset.callback(cog, NS(send=AsyncMock()), NS(id=1, mention=""), amount)
-            row = await db.user(1)
-            assert row["total"] == amount and row["coins"] >= 0 and row["gifted"] >= 0
+            assert await db.coins(1) == amount
         await db.close()
     asyncio.run(go())
 
@@ -3648,9 +3656,7 @@ def test_shop_buttons_open_the_right_thing():
         assert [f.fp.read() for f in files] == [shop.drawn["stream"][1]] * 2  # the page they asked for, and all of it
         await ShopButton("buy", "color").callback(mine)  # no coins yet
         assert "costs 10,000" in str(shop.bot.on_slash_error.call_args.args[1]) and not mine.response.send_modal.await_count
-        await db.earn(1, gifted=200_000)
-        await ShopButton("buy", "box").callback(mine)
-        assert "Gift coins" in str(shop.bot.on_slash_error.call_args.args[1])
+        await db.earn(1, coins=200_000)
         await ShopButton("buy", "color").callback(mine)
         form = mine.response.send_modal.call_args.args[0]
         form.children[0].component._values = ["Pink"]
@@ -3672,12 +3678,11 @@ def test_prestige_is_paid_back_when_the_role_fails():
     async def go():
         db, guild, shop = await open_shop()
         member = ShopMember(guild, 1)
-        await db.earn(1, coins=PRESTIGE_PRICE - 10, gifted=10)
+        await db.earn(1, coins=PRESTIGE_PRICE)
         member.fail = forbidden()
         with pytest.raises(discord.Forbidden):
             await shop.buy_prestige(member, 1)
-        data = await db.user(1)
-        assert (data["coins"], data["gifted"]) == (PRESTIGE_PRICE - 10, 10) and not member.mine
+        assert await db.coins(1) == PRESTIGE_PRICE and not member.mine
         member.fail = None
         with pytest.raises(commands.BadArgument):  # one at a time, in order
             await shop.buy_prestige(member, 10)
@@ -3694,7 +3699,7 @@ def test_bought_colors_show_over_ranks_but_stay_under_the_mods():
         one, two, mod = ShopMember(guild, 1, 3), ShopMember(guild, 2), ShopMember(guild, 3, 4)
         price = ITEMS["color"].price
         for who in (1, 2, 3):
-            await db.earn(who, gifted=price * 2)
+            await db.earn(who, coins=price * 2)
         await shop.buy_color(one, "Pink")
         await shop.buy_color(two, "", f"#{COLORS['Pink']:06x}")
         assert guild.names() == ["@everyone", "Viewers", "Prestige 1", "Master Prestige", "Color #F472B6", "Moderator", "Admin", "Bot", "Owner"]
@@ -3811,7 +3816,7 @@ def test_order_is_settled_exactly_once():
     async def go():
         db, guild, shop = await open_shop()
         member, price = ShopMember(guild, 1), ITEMS["shoutout"].price
-        await db.earn(1, coins=price * 2 - 500, gifted=500)
+        await db.earn(1, coins=price * 2)
         order = lambda text, key="shoutout": shop.order(member, text, key)
         with pytest.raises(commands.BadArgument):
             await order("a slur")
@@ -3826,8 +3831,7 @@ def test_order_is_settled_exactly_once():
         assert "](https://x.co" not in reminder.kwargs["embed"].description
         post = (await db.one("SELECT message_id FROM orders"))[0]
         assert await shop.close_order(post, refund=True) and not await shop.close_order(post, refund=False)
-        data = await db.user(1)
-        assert (data["coins"], data["gifted"]) == (price * 2 - 500, 500)  # the same kinds of coins
+        assert await db.coins(1) == price * 2
         await db.set("live", {"active": True})
         await order("now")
         assert str(config.STREAMER_ID) in guild.modlog.send.call_args.args[0] and not guild.modlog.send.call_args.kwargs["silent"]
@@ -3999,7 +4003,7 @@ def test_card_styles_can_be_tried_on_first():
         with pytest.raises(commands.BadArgument, match="costs"):
             await take(looks)
         assert not await db.styles(1)
-        await db.earn(1, gifted=price * 2)
+        await db.earn(1, coins=price * 2)
         for style, left, now in (("gold", price, {"gold": True}), ("fire", 0, {"gold": False, "fire": True}), ("gold", 0, {"gold": True, "fire": False}),
                                  ("off", 0, {"gold": False, "fire": False})):
             click, looks = await open_looks()
@@ -4010,7 +4014,7 @@ def test_card_styles_can_be_tried_on_first():
             await take(looks)  # double click
             assert await db.coins(1) == left and await db.styles(1) == now
             yes.delete_original_response.assert_awaited_once()
-        await db.earn(1, gifted=price)
+        await db.earn(1, coins=price)
         click, looks = await open_looks()
         await choose(looks, "gold")  # theirs, so it's free
         old, drawing_it, drawn = looks.take.custom_id, asyncio.Event(), asyncio.Event()
@@ -4088,7 +4092,7 @@ def test_pie_lands_in_general_and_leaves_people_alone():
         me, target, him, bot = ShopMember(guild, 1), ShopMember(guild, 2), ShopMember(guild, config.STREAMER_ID), ShopMember(guild, 4)
         target.mention, bot.bot = "<@2>", True
         guild.general.send = guild_send
-        await db.earn(1, gifted=price * 10)
+        await db.earn(1, coins=price * 10)
 
         async def throw(at, luck=.5):
             click = press(shop, me, opened_by=me)
@@ -4116,19 +4120,17 @@ def test_pie_lands_in_general_and_leaves_people_alone():
         guild.general.send = AsyncMock(side_effect=forbidden())
         with pytest.raises(discord.Forbidden):
             await throw(target)
-        assert (await db.user(1))["gifted"] == price * 8  # paid back, and they can try again
+        assert await db.coins(1) == price * 8  # paid back, and they can try again
         guild.general.send = guild_send
         await throw(target)
-        left = dict(await db.user(1))
-        await db.earn(1, coins=500, gifted=500 - left["gifted"])  # both kinds
+        await db.earn(1, coins=1000 - await db.coins(1))
         for broken in (discord.HTTPException(NS(status=503, reason="down"), "down"), MemoryError()):
             await db.run("DELETE FROM perks WHERE kind = 'pied'")
             with quick(), patch("cogs.games.drawing.draw", AsyncMock(side_effect=broken)):
                 _, after = await drops.bot.get_cog("Shows").pie(me, 1000, target)
-                assert (await db.user(1))["total"] == 0
+                assert await db.coins(1) == 0
                 await after()
-            now = await db.user(1)
-            assert (now["coins"], now["gifted"]) == (500, 500) and "got the coins back" in sent[-1].changes[-1]["content"]
+            assert await db.coins(1) == 1000 and "got the coins back" in sent[-1].changes[-1]["content"]
             assert not await db.all("SELECT * FROM perks WHERE kind = 'pied'")  # there was no pie, so nobody has to wait
         assert shop.form("pie").children[0].component.required  # or it can be sent empty
         await db.close()
@@ -4163,16 +4165,15 @@ def test_coin_rain_is_paid_once_and_never_lost():
         db, guild, drops, posted, _, _ = await open_shows()
         shop, price = drops.bot.get_cog("Shop"), ITEMS["rain"].price
         me, friends = ShopMember(guild, 1), [ShopMember(guild, 2), ShopMember(guild, 3)]
-        everyone = lambda: db.one("SELECT SUM(coins) c, SUM(gifted) g FROM users")
 
         async def buy():
             click, yes = press(shop, me, opened_by=me), press(shop, me, private=True)
             await ShopButton("buy", "rain").callback(click)
             if click.followup.send.await_count:
                 await click.followup.send.call_args.kwargs["view"].yes.callback(yes)
-        await db.earn(1, coins=price - 1, gifted=price)
+        await db.earn(1, coins=price - 1)
         await buy()
-        assert "Gift coins" in str(shop.bot.on_slash_error.call_args.args[1]) and not posted  # those can't be given away
+        assert "costs" in str(shop.bot.on_slash_error.call_args.args[1]) and not posted
         await db.earn(1, coins=price * 3 + 1)
         await buy()
         assert (await db.user(1))["coins"] == price * 3 and f"<@1> made it rain {price:,}" in posted[0].text and posted[0].button == "I'm in"
@@ -4198,11 +4199,11 @@ def test_coin_rain_is_paid_once_and_never_lost():
         assert (await db.user(1))["coins"] == price * 3 and "Nobody came" in me.send.call_args.args[0] and not await db.get("drop")
         await buy()  # a mod deletes it
         await drops.on_raw_message_delete(NS(message_id=posted[-1].id))
-        assert tuple(await everyone()) == (price * 4, price) and not await db.get("drop")
+        assert (await db.one("SELECT SUM(coins) c FROM users"))["c"] == price * 4 and not await db.get("drop")
         guild.general.send = AsyncMock(side_effect=forbidden())
         with pytest.raises(discord.Forbidden):
             await buy()
-        assert tuple(await everyone()) == (price * 4, price)
+        assert (await db.one("SELECT SUM(coins) c FROM users"))["c"] == price * 4
         await db.close()
     asyncio.run(go())
 
@@ -4289,13 +4290,13 @@ def test_coins_shows_what_they_are_kept_in():
         cog.photo, games.reveal = AsyncMock(return_value=b"x"), AsyncMock()
         me, admin = ShopMember(guild, 1), ShopMember(guild, 2)
         me.guild_permissions, admin.guild_permissions = NS(administrator=False), NS(administrator=True)
-        await db.earn(1, coins=1200, gifted=50)
+        await db.earn(1, coins=1250)
         await db.earn(2, coins=9000)
-        for member, total, line, text in ((None, 1250, "#1 on the leaderboard", "50 of them"), (admin, 9000, "Spend them in the /shop", "9,000"),
+        for member, total, line, text in ((None, 1250, "#1 on the leaderboard", "**1,250**"), (admin, 9000, "Spend them in the /shop", "9,000"),
                                           (ShopMember(guild, 3), 0, "Chat, use /daily or grab a drop to fill it", "**0**")):
             await Economy.coins.callback(cog, NS(author=me, guild=guild, defer=AsyncMock(), send=AsyncMock()), member)
             _, moving, still, said = games.reveal.call_args.args
-            assert moving.args[2:] == still.args[2:] == (total, line) and text in said and ("gifts" in said) == (total == 1250)
+            assert moving.args[2:] == still.args[2:] == (total, line) and text in said
         await db.close()
     asyncio.run(go())
 
@@ -4372,7 +4373,7 @@ def test_leaderboard_leaves_out_admins_and_shows_your_own_place():
             if i == 3:  # fails once
                 asset.read.side_effect = [discord.NotFound(NS(status=404, reason="gone"), "gone"), red]
             member.display_avatar = NS(replace=lambda asset=asset, **_: asset)
-            await db.earn(i, coins=100_000 - i * 1000, gifted=i, xp=i * 100)
+            await db.earn(i, coins=100_000 - i * 999, xp=i * 100)
         await db.earn(99, coins=10**9)  # left the server
         assert [m.id for m, _ in await cog.ranking(guild, "coins")] == list(range(2, 16))
         assert [m.id for m, _ in await cog.ranking(guild, "xp")] == list(range(15, 1, -1))
@@ -4463,7 +4464,7 @@ def test_games_settle_before_the_animation():
     async def go():
         db, guild, shop = await open_shop()
         games, member = shop.bot.get_cog("Games"), ShopMember(guild, 1)
-        await db.earn(1, coins=1000, gifted=5000)
+        await db.earn(1, coins=6000)
         shown_at = []
 
         async def show(**what):
@@ -4479,13 +4480,13 @@ def test_games_settle_before_the_animation():
             await again.children[1].callback(click)  # double it
             await again.children[1].callback(click)
         assert await db.coins(1) == 5000 and len(changes(click)) == 2 and not click.response.defer.await_count
-        await db.earn(1, coins=700)
+        await db.earn(1, coins=700 - 5000)
         with quick(), patch("random.random", return_value=0.9):
             await games.flip(member, 100, show)
             assert len(shown_at[-1][2].children) == 2
             await games.flip(member, 400, show)
         assert [b.label for b in shown_at[-1][2].children] == ["Flip again"]  # 200 left, so no doubling
-        with pytest.raises(commands.BadArgument):  # gift coins stay out of the games
+        with pytest.raises(commands.BadArgument, match=r"You have \*\*200\*\*"):
             await games.spin(member, 201, show)
         await db.close()
     asyncio.run(go())
@@ -4579,7 +4580,7 @@ def test_again_without_the_coins_leaves_no_dead_buttons():
         again = show.await_args.kwargs["view"]
         await again.children[0].callback(click := press(shop, member))
         assert changes(click) == [{"view": None}] and click.response.edit_message.await_count == 1  # before the error becomes the answer
-        assert len(told(click)) == 1 and "have that many" in told(click)[0]
+        assert len(told(click)) == 1 and "You have **0**" in told(click)[0]
         await again.on_timeout()
         assert show.await_args.kwargs == {"view": None}
         await db.close()
@@ -4751,14 +4752,13 @@ def test_drop_pays_only_the_first():
         assert not await drops.post(guild.general)  # one at a time
         coins = (await db.get("drop"))["coins"]
         for p in people:
-            await db.earn(p.id, coins=700, gifted=50)
+            await db.earn(p.id, coins=700)
         assert KINDS["chest"].low <= coins <= KINDS["chest"].high and f"{coins:,}" not in posted[0].text
         clicks = [on_drop(drops, p, posted[0]) for p in people]
         with quick():
             await asyncio.gather(*(Grab().grab.callback(c) for c in clicks))
             await Grab().grab.callback(clicks[0])  # pressed again
-        have = sorted([((u := await db.user(p.id))["gifted"], u["coins"]) for p in people])
-        assert have == [(50, 700)] * 4 + [(50, 700 + coins)] and not db.conn.in_transaction
+        assert sorted([await db.coins(p.id) for p in people]) == [700] * 4 + [700 + coins] and not db.conn.in_transaction
         assert [len(told(c)) for c in clicks].count(1) == 5
         shown = next(changes(c) for c in clicks if changes(c))
         assert shown[0]["view"] is None and [f.filename for s in shown[1:] for f in s["attachments"]] == ["game.gif", "result.jpg"]
@@ -5056,7 +5056,7 @@ def test_heist_pays_each_for_their_own_choices(undrawn):
         people = [ShopMember(h.guild, n) for n in range(1, 6)]
         for p in people:
             p.display_name, p.mention = f"p{p.id}", f"<@{p.id}>"
-            await h.db.earn(p.id, coins=1000, gifted=50)
+            await h.db.earn(p.id, coins=1000)
         a, b, c, d, e = people
         h.script = [
             [(p, "join") for p in (b, c, d, e)] + [(a, "start")],
@@ -5070,7 +5070,7 @@ def test_heist_pays_each_for_their_own_choices(undrawn):
             await h.cog.rob(a, 500, h.show)
         assert not h.script
         assert [(await h.db.user(p.id))["coins"] for p in people] == [500 + 800, 500, 500 + 1400, 500 + 1400, 500]
-        assert [(await h.db.user(p.id))["gifted"] for p in people] == [50] * 5 and not await h.db.all("SELECT * FROM stakes")
+        assert not await h.db.all("SELECT * FROM stakes")
         end = h.texts()[-1]
         assert "<@1> got away with **800**" in end and "<@2> got caught and lost **500**" in end and "<@4> got away with **1,400**" in end
         before_result = [t for t in h.texts() if "Red:" in t or "Blue:" in t][-1]
@@ -5111,7 +5111,7 @@ def test_heist_lobby(undrawn):
         host, rich, poor = (ShopMember(h.guild, n) for n in (1, 2, 3))
         await h.db.earn(1, coins=500)
         await h.db.earn(2, coins=500)
-        await h.db.earn(3, coins=499, gifted=5000)
+        await h.db.earn(3, coins=499)
         lobby = heists.Lobby(h.cog, host, 500)
 
         for member, what, crew, done in (
@@ -5619,10 +5619,10 @@ def test_lottery_tickets_cost_earned_coins():
         said = await asyncio.gather(*(him.buy(1, 20) for _ in range(3)))  # three quick presses
         assert sorted(s.startswith("You bought 15 tickets for **7,500**") for s in said) == [False, False, True]
         assert sum("all 20 tickets already" in s for s in said) == 2 and await db.coins(1) == 10_000
-        await db.earn(77, gifted=1_000_000, coins=600)
+        await db.earn(77, coins=600)
         said = await him.buy(77, 5)
-        assert said.startswith("5 tickets cost 2,500") and "TikTok gifts" in said
-        assert "You bought 1 ticket for" in await him.buy(77, 1) and (await db.user(77))["gifted"] == 1_000_000
+        assert said.startswith("5 tickets cost 2,500. You have **600**")
+        assert "You bought 1 ticket for" in await him.buy(77, 1) and await db.coins(77) == 100
         assert (await him.buy(77, 1)).startswith("1 ticket costs 500")
         assert await db.tickets({1, 2}) == (26, 25, 2)  # 77 isn't here
         for who in range(100, 250):
@@ -5859,13 +5859,12 @@ async def put_bounty(cog, by, on, coins, crime=None):
     return moving.args[2:]
 
 
-def test_bounties_add_up_and_cost_earned_coins():
+def test_bounties_add_up():
     async def check(db, shop, cog, people):
         a, b, c, *_ = people
         assert await put_bounty(cog, a, c, 4000, "stealing my snacks") == ("for stealing my snacks", 4000)
         assert (await put_bounty(cog, b, c, 1500))[1] == 5500  # on top of the other one
         assert [await db.coins(p.id) for p in (a, b, c)] == [6000, 8500, 10_000]
-        await db.earn(a.id, gifted=50_000)
         for on, coins in ((c, 6001), (a, 1000), (NS(bot=True), 1000)):  # too much, themselves, a bot
             with pytest.raises(commands.BadArgument):
                 await put_bounty(cog, a, on, coins)
@@ -5941,7 +5940,7 @@ def test_duel_that_cant_be_saved_costs_nobody_anything():
     async def check(db, shop, cog, people):
         a, b, c, *_ = people
         await put_bounty(cog, c, b, 1000)
-        await db.run("UPDATE users SET coins = 500, gifted = 9000 WHERE user_id = ?", b.id)  # gifts can't be gambled
+        await db.run("UPDATE users SET coins = 500 WHERE user_id = ?", b.id)
         assert await db.end_duel(a.id, b.id, 2000, WINS) == await db.end_duel(b.id, a.id, 2000, WINS) == (b.id, 0, 0)
         assert await db.end_duel(b.id, 404, 1, WINS) == (404, 0, 0)  # someone who never earned any
         with patch.object(db.conn, "commit", side_effect=OSError("disk full")), pytest.raises(OSError):
